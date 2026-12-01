@@ -1,14 +1,11 @@
 package cmd
 
 import (
-	"encoding/json"
 	"fmt"
-	"io/ioutil"
 	"os"
 	"strconv"
 	"strings"
 
-	"github.com/fbsobreira/gotron-sdk/pkg/common"
 	"github.com/spf13/cobra"
 	"gopkg.in/yaml.v2"
 )
@@ -18,14 +15,14 @@ func init() {
 		Use:   "config",
 		Short: "update default config",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			cmd.Help()
-			return nil
+			return cmd.Help()
 		},
 	}
 
 	cmdConfig.AddCommand([]*cobra.Command{{
 		Use:   "set [param] [value]",
 		Short: "set default config",
+		Args:  cobra.ExactArgs(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
 
 			var err error
@@ -54,6 +51,12 @@ func init() {
 				if config.WithTLS, err = strconv.ParseBool(args[1]); err != nil {
 					return err
 				}
+			case "timeout":
+				t, err := strconv.ParseUint(args[1], 10, 32)
+				if err != nil {
+					return fmt.Errorf("timeout must be a whole number of seconds: %w", err)
+				}
+				config.Timeout = uint32(t)
 			default:
 				return fmt.Errorf("parameter not found")
 			}
@@ -67,8 +70,9 @@ func init() {
 		RunE: func(cmd *cobra.Command, args []string) error {
 			switch args[0] {
 			case "all":
-				asJSON, _ := json.Marshal(config)
-				fmt.Println(common.JSONPrettyFormat(string(asJSON)))
+				if err := printJSON(cmd, config); err != nil {
+					return err
+				}
 			case "node":
 				fmt.Println(config.Node)
 			case "ledger":
@@ -81,6 +85,8 @@ func init() {
 				fmt.Println(config.APIKey)
 			case "withTLS":
 				fmt.Println(config.WithTLS)
+			case "timeout":
+				fmt.Println(config.Timeout)
 			default:
 				return fmt.Errorf("parameter not found")
 			}
@@ -91,11 +97,31 @@ func init() {
 	RootCmd.AddCommand(cmdConfig)
 }
 
+// configErr is the error initConfig hit while locating or creating the config
+// folder. initConfig runs during package init and cannot return it, so
+// RootCmd.PersistentPreRunE returns it before any command runs.
+var configErr error
+
+// resolveConfigDir returns the tronctl config folder, $HOME/.config/tronctl.
+// It is the path tronctl has always used, even when HOME is unset: on Windows,
+// where HOME usually is unset, that is /.config/tronctl at the drive root, and
+// existing configs there must keep loading.
+func resolveConfigDir() string {
+	return os.Getenv("HOME") + "/.config/tronctl"
+}
+
+// initConfig loads the config file, writing the defaults when there is none.
+// If the config folder cannot be located or created it keeps the defaults in
+// memory, so flag registration still works, and records the error in
+// configErr.
 func initConfig() {
-	ConfigDir = os.Getenv("HOME") + "/.config/tronctl"
-	if err := os.MkdirAll(ConfigDir, 0700); err != nil {
-		panic(err.Error())
+	dir := resolveConfigDir()
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		configErr = fmt.Errorf("create the tronctl config folder %s (is $HOME set?): %w", dir, err)
+		config = &Config{Node: defaultNodeAddr, Timeout: defaultTimeout}
+		return
 	}
+	ConfigDir = dir
 	DefaultConfigFile = ConfigDir + "/config.default"
 	var err error
 	config, err = LoadConfig()
@@ -108,7 +134,9 @@ func initConfig() {
 			config.NoPretty = false
 			config.APIKey = ""
 			config.WithTLS = false
-			SaveConfig(config)
+			if err = SaveConfig(config); err != nil {
+				panic(fmt.Sprintf("Failed to write to config file %s.", DefaultConfigFile))
+			}
 		} else {
 			panic(err.Error())
 		}
@@ -117,7 +145,7 @@ func initConfig() {
 
 // LoadConfig loads config file in yaml format
 func LoadConfig() (*Config, error) {
-	in, err := ioutil.ReadFile(DefaultConfigFile)
+	in, err := os.ReadFile(DefaultConfigFile)
 	readConfig := &Config{}
 	if err == nil {
 		if err := yaml.Unmarshal(in, readConfig); err != nil {
@@ -133,7 +161,7 @@ func SaveConfig(conf *Config) error {
 	if err != nil {
 		return err
 	}
-	if err := ioutil.WriteFile(DefaultConfigFile, out, 0600); err != nil {
+	if err := os.WriteFile(DefaultConfigFile, out, 0600); err != nil {
 		panic(fmt.Sprintf("Failed to write to config file %s.", DefaultConfigFile))
 	}
 	return nil

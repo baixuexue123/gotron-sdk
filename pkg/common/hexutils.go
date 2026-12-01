@@ -2,12 +2,10 @@ package common
 
 import (
 	"encoding/hex"
-	"strings"
 )
 
-var (
-	EmptyString = &hexError{"empty hex string"}
-)
+// EmptyString is the error returned when decoding an empty hex string.
+var EmptyString = &hexError{"empty hex string"}
 
 type hexError struct {
 	msg string
@@ -24,13 +22,15 @@ func BytesToHexString(bytes []byte) string {
 	return "0x" + string(encode)
 }
 
-// HexStringToBytes hex string as bytes
+// HexStringToBytes decodes a hex string (with or without "0x" prefix) into bytes.
 func HexStringToBytes(input string) ([]byte, error) {
 	if len(input) == 0 {
 		return nil, EmptyString
 	}
-
-	return hex.DecodeString(strings.Replace(input, "0x", "", -1))
+	if Has0xPrefix(input) {
+		input = input[2:]
+	}
+	return hex.DecodeString(input)
 }
 
 // ToHex returns the hex representation of b, prefixed with '0x'.
@@ -45,7 +45,7 @@ func ToHex(b []byte) string {
 	return "0x" + hex
 }
 
-// ToHexArray creates a array of hex-string based on []byte
+// ToHexArray converts each byte slice in b to a "0x"-prefixed hex string.
 func ToHexArray(b [][]byte) []string {
 	r := make([]string, len(b))
 	for i := range b {
@@ -87,8 +87,8 @@ func isHexCharacter(c byte) bool {
 	return ('0' <= c && c <= '9') || ('a' <= c && c <= 'f') || ('A' <= c && c <= 'F')
 }
 
-// isHex validates whether each byte is valid hexadecimal string.
-func isHex(str string) bool {
+// IsHex validates whether each byte is valid hexadecimal string.
+func IsHex(str string) bool {
 	if len(str)%2 != 0 {
 		return false
 	}
@@ -148,7 +148,7 @@ func LeftPadBytes(slice []byte, l int) []byte {
 	return padded
 }
 
-// TrimLeftZeroes returns a subslice of s without leading zeroes
+// TrimLeftZeroes returns a subslice of s without leading zero bytes.
 func TrimLeftZeroes(s []byte) []byte {
 	idx := 0
 	for ; idx < len(s); idx++ {

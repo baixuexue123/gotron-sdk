@@ -1,3 +1,4 @@
+// Package common provides shared utilities for encoding, hashing, and data conversion.
 package common
 
 import (
@@ -10,10 +11,12 @@ import (
 const addressLength = 20
 const prefixMainnet = 0x41
 
+// Encode returns the Base58 encoding of input using the Bitcoin alphabet.
 func Encode(input []byte) string {
 	return base58.Encode(input, base58.BitcoinAlphabet)
 }
 
+// EncodeCheck returns the Base58Check encoding of input (Base58 with a 4-byte SHA-256d checksum).
 func EncodeCheck(input []byte) string {
 	h256h0 := sha256.New()
 	h256h0.Write(input)
@@ -23,16 +26,18 @@ func EncodeCheck(input []byte) string {
 	h256h1.Write(h0)
 	h1 := h256h1.Sum(nil)
 
-	inputCheck := input
-	inputCheck = append(inputCheck, h1[:4]...)
+	inputCheck := append(append([]byte(nil), input...), h1[:4]...)
 
 	return Encode(inputCheck)
 }
 
+// Decode returns the bytes represented by the Base58 string input.
 func Decode(input string) ([]byte, error) {
 	return base58.Decode(input, base58.BitcoinAlphabet)
 }
 
+// DecodeCheck decodes a Base58Check string, validates the checksum and TRON prefix (0x41),
+// and returns the decoded bytes (prefix + 20-byte address payload) without the checksum.
 func DecodeCheck(input string) ([]byte, error) {
 	decodeCheck, err := Decode(input)
 	if err != nil {

@@ -1,17 +1,13 @@
 package cmd
 
 import (
-	"encoding/json"
 	"fmt"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/fbsobreira/gotron-sdk/pkg/address"
-	"github.com/fbsobreira/gotron-sdk/pkg/client/transaction"
 	"github.com/fbsobreira/gotron-sdk/pkg/common"
-	"github.com/fbsobreira/gotron-sdk/pkg/keystore"
-	"github.com/fbsobreira/gotron-sdk/pkg/store"
 	"github.com/spf13/cobra"
 )
 
@@ -20,8 +16,8 @@ var (
 	proposalList     []string
 )
 
-func proposalSub() []*cobra.Command {
-	cmdProposalList := &cobra.Command{
+func proposalListCmd() *cobra.Command {
+	cmd := &cobra.Command{
 		Use:   "list",
 		Short: "List network proposals",
 		Args:  cobra.NoArgs,
@@ -67,14 +63,15 @@ func proposalSub() []*cobra.Command {
 			result["totalCount"] = len(list.Proposals)
 			result["filterCount"] = len(pList)
 			result["proposals"] = pList
-			asJSON, _ := json.Marshal(result)
-			fmt.Println(common.JSONPrettyFormat(string(asJSON)))
-			return nil
+			return printJSON(cmd, result)
 		},
 	}
-	cmdProposalList.Flags().BoolVar(&newOnlyProposals, "new", false, "Show only new proposals")
+	cmd.Flags().BoolVar(&newOnlyProposals, "new", false, "Show only new proposals")
+	return cmd
+}
 
-	cmdProposalApprove := &cobra.Command{
+func proposalApproveCmd() *cobra.Command {
+	return &cobra.Command{
 		Use:   "approve",
 		Short: "Approve network proposal",
 		Args:  cobra.ExactArgs(2),
@@ -96,18 +93,11 @@ func proposalSub() []*cobra.Command {
 			if err != nil {
 				return err
 			}
-			var ctrlr *transaction.Controller
-			if useLedgerWallet {
-				account := keystore.Account{Address: signerAddress.GetAddress()}
-				ctrlr = transaction.NewController(conn, nil, &account, tx.Transaction, opts)
-			} else {
-				ks, acct, err := store.UnlockedKeystore(signerAddress.String(), passphrase)
-				if err != nil {
-					return err
-				}
-				ctrlr = transaction.NewController(conn, ks, acct, tx.Transaction, opts)
+			ctrlr, err := newController(signerAddress, tx.Transaction)
+			if err != nil {
+				return err
 			}
-			if err = ctrlr.ExecuteTransaction(); err != nil {
+			if stop, err := executeOrDryRun(cmd, ctrlr); err != nil || stop {
 				return err
 			}
 
@@ -119,21 +109,21 @@ func proposalSub() []*cobra.Command {
 			result := make(map[string]interface{})
 			result["from"] = signerAddress.String()
 			result["txID"] = common.BytesToHexString(tx.GetTxid())
-			result["blockNumber"] = ctrlr.Receipt.BlockNumber
-			result["message"] = string(ctrlr.Result.Message)
+			result["blockNumber"] = ctrlr.Receipt.GetBlockNumber()
+			result["message"] = string(ctrlr.Result.GetMessage())
 			result["receipt"] = map[string]interface{}{
-				"fee":      ctrlr.Receipt.Fee,
-				"netFee":   ctrlr.Receipt.Receipt.NetFee,
-				"netUsage": ctrlr.Receipt.Receipt.NetUsage,
+				"fee":      ctrlr.Receipt.GetFee(),
+				"netFee":   ctrlr.Receipt.GetReceipt().GetNetFee(),
+				"netUsage": ctrlr.Receipt.GetReceipt().GetNetUsage(),
 			}
 
-			asJSON, _ := json.Marshal(result)
-			fmt.Println(common.JSONPrettyFormat(string(asJSON)))
-			return nil
+			return printJSON(cmd, result)
 		},
 	}
+}
 
-	cmdProposalWithdraw := &cobra.Command{
+func proposalWithdrawCmd() *cobra.Command {
+	return &cobra.Command{
 		Use:   "withdraw",
 		Short: "Withdraw network proposal",
 		Args:  cobra.ExactArgs(1),
@@ -151,18 +141,11 @@ func proposalSub() []*cobra.Command {
 			if err != nil {
 				return err
 			}
-			var ctrlr *transaction.Controller
-			if useLedgerWallet {
-				account := keystore.Account{Address: signerAddress.GetAddress()}
-				ctrlr = transaction.NewController(conn, nil, &account, tx.Transaction, opts)
-			} else {
-				ks, acct, err := store.UnlockedKeystore(signerAddress.String(), passphrase)
-				if err != nil {
-					return err
-				}
-				ctrlr = transaction.NewController(conn, ks, acct, tx.Transaction, opts)
+			ctrlr, err := newController(signerAddress, tx.Transaction)
+			if err != nil {
+				return err
 			}
-			if err = ctrlr.ExecuteTransaction(); err != nil {
+			if stop, err := executeOrDryRun(cmd, ctrlr); err != nil || stop {
 				return err
 			}
 
@@ -174,23 +157,23 @@ func proposalSub() []*cobra.Command {
 			result := make(map[string]interface{})
 			result["from"] = signerAddress.String()
 			result["txID"] = common.BytesToHexString(tx.GetTxid())
-			result["blockNumber"] = ctrlr.Receipt.BlockNumber
-			result["message"] = string(ctrlr.Result.Message)
+			result["blockNumber"] = ctrlr.Receipt.GetBlockNumber()
+			result["message"] = string(ctrlr.Result.GetMessage())
 			result["receipt"] = map[string]interface{}{
-				"fee":      ctrlr.Receipt.Fee,
-				"netFee":   ctrlr.Receipt.Receipt.NetFee,
-				"netUsage": ctrlr.Receipt.Receipt.NetUsage,
+				"fee":      ctrlr.Receipt.GetFee(),
+				"netFee":   ctrlr.Receipt.GetReceipt().GetNetFee(),
+				"netUsage": ctrlr.Receipt.GetReceipt().GetNetUsage(),
 			}
 
-			asJSON, _ := json.Marshal(result)
-			fmt.Println(common.JSONPrettyFormat(string(asJSON)))
-			return nil
+			return printJSON(cmd, result)
 		},
 	}
+}
 
-	cmdProposalCreate := &cobra.Command{
+func proposalCreateCmd() *cobra.Command {
+	cmd := &cobra.Command{
 		Use:   "create",
-		Short: "Approve network proposal",
+		Short: "Create network proposal",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if signerAddress.String() == "" {
@@ -208,8 +191,8 @@ func proposalSub() []*cobra.Command {
 					return fmt.Errorf("invalid param ID: %s %+v", proposalKeyValue[0], err)
 				}
 
-				if proposals[paramID] > 0 {
-					return fmt.Errorf("proposal colision %d:%d -> %s", paramID, proposals[paramID], proposal)
+				if _, exists := proposals[paramID]; exists {
+					return fmt.Errorf("proposal collision %d:%d -> %s", paramID, proposals[paramID], proposal)
 				}
 				// check proposal value
 				proposalValue, err := strconv.ParseInt(proposalKeyValue[1], 10, 64)
@@ -224,18 +207,11 @@ func proposalSub() []*cobra.Command {
 				return err
 			}
 
-			var ctrlr *transaction.Controller
-			if useLedgerWallet {
-				account := keystore.Account{Address: signerAddress.GetAddress()}
-				ctrlr = transaction.NewController(conn, nil, &account, tx.Transaction, opts)
-			} else {
-				ks, acct, err := store.UnlockedKeystore(signerAddress.String(), passphrase)
-				if err != nil {
-					return err
-				}
-				ctrlr = transaction.NewController(conn, ks, acct, tx.Transaction, opts)
+			ctrlr, err := newController(signerAddress, tx.Transaction)
+			if err != nil {
+				return err
 			}
-			if err = ctrlr.ExecuteTransaction(); err != nil {
+			if stop, err := executeOrDryRun(cmd, ctrlr); err != nil || stop {
 				return err
 			}
 
@@ -247,23 +223,28 @@ func proposalSub() []*cobra.Command {
 			result := make(map[string]interface{})
 			result["from"] = signerAddress.String()
 			result["txID"] = common.BytesToHexString(tx.GetTxid())
-			result["blockNumber"] = ctrlr.Receipt.BlockNumber
-			result["message"] = string(ctrlr.Result.Message)
+			result["blockNumber"] = ctrlr.Receipt.GetBlockNumber()
+			result["message"] = string(ctrlr.Result.GetMessage())
 			result["receipt"] = map[string]interface{}{
-				"fee":      ctrlr.Receipt.Fee,
-				"netFee":   ctrlr.Receipt.Receipt.NetFee,
-				"netUsage": ctrlr.Receipt.Receipt.NetUsage,
+				"fee":      ctrlr.Receipt.GetFee(),
+				"netFee":   ctrlr.Receipt.GetReceipt().GetNetFee(),
+				"netUsage": ctrlr.Receipt.GetReceipt().GetNetUsage(),
 			}
 
-			asJSON, _ := json.Marshal(result)
-			fmt.Println(common.JSONPrettyFormat(string(asJSON)))
-			return nil
+			return printJSON(cmd, result)
 		},
 	}
+	cmd.Flags().StringSliceVar(&proposalList, "params", []string{}, "ID:VALUE,ID:VALUE")
+	return cmd
+}
 
-	cmdProposalCreate.Flags().StringSliceVar(&proposalList, "params", []string{}, "ID:VALUE,ID:VALUE")
-
-	return []*cobra.Command{cmdProposalList, cmdProposalApprove, cmdProposalWithdraw, cmdProposalCreate}
+func proposalSub() []*cobra.Command {
+	return []*cobra.Command{
+		proposalListCmd(),
+		addSigningFlags(proposalApproveCmd()),
+		addSigningFlags(proposalWithdrawCmd()),
+		addSigningFlags(proposalCreateCmd()),
+	}
 }
 
 func init() {
@@ -271,8 +252,7 @@ func init() {
 		Use:   "proposal",
 		Short: "Network upgrade proposal",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			cmd.Help()
-			return nil
+			return cmd.Help()
 		},
 	}
 

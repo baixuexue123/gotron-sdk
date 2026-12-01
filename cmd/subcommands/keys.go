@@ -6,19 +6,16 @@ import (
 	"fmt"
 	"os"
 
-	"github.com/btcsuite/btcd/btcec/v2"
 	"github.com/fatih/color"
 	"github.com/fbsobreira/gotron-sdk/pkg/account"
 	"github.com/fbsobreira/gotron-sdk/pkg/address"
-	"github.com/fbsobreira/gotron-sdk/pkg/common"
 	c "github.com/fbsobreira/gotron-sdk/pkg/common"
-	"golang.org/x/crypto/ssh/terminal"
-
+	"github.com/fbsobreira/gotron-sdk/pkg/keys"
 	"github.com/fbsobreira/gotron-sdk/pkg/ledger"
 	"github.com/fbsobreira/gotron-sdk/pkg/mnemonic"
 	"github.com/fbsobreira/gotron-sdk/pkg/store"
 	"github.com/spf13/cobra"
-	"github.com/tyler-smith/go-bip39"
+	"golang.org/x/term"
 )
 
 const (
@@ -35,21 +32,35 @@ var (
 	)
 )
 
-func keysSub() []*cobra.Command {
-	cmdList := &cobra.Command{
+func keysListCmd() *cobra.Command {
+	cmd := &cobra.Command{
 		Use:   "list",
 		Short: "List all the local accounts",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if useLedgerWallet {
-				ledger.ProcessAddressCommand()
+				dev, err := ledger.OpenDevice()
+				if err != nil {
+					return err
+				}
+				defer func() { _ = dev.Close() }()
+				addr, err := dev.GetAddress()
+				if err != nil {
+					return err
+				}
+				fmt.Printf("%-24s\t\t%23s\n", "NAME", "ADDRESS")
+				// TODO: add Device.Name() to the ledger.Device interface to support
+				// Nano X, Nano S Plus, Stax, and Flex models instead of hardcoding.
+				fmt.Printf("%-48s\t%s\n", "Ledger Nano S", addr)
 				return nil
 			}
-			store.DescribeLocalAccounts()
-			return nil
+			return writeAccountListTo(cmd.OutOrStdout(), cmd.ErrOrStderr())
 		},
 	}
+	return cmd
+}
 
-	cmdLocation := &cobra.Command{
+func keysLocationCmd() *cobra.Command {
+	cmd := &cobra.Command{
 		Use:   "location",
 		Short: "Show where `tronctl` keeps accounts & their keys",
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -57,13 +68,27 @@ func keysSub() []*cobra.Command {
 			return nil
 		},
 	}
+	return cmd
+}
 
-	cmdAdd := &cobra.Command{
+func keysAddCmd() *cobra.Command {
+	var scheme string
+	cmd := &cobra.Command{
 		Use:   "add <ACCOUNT_NAME>",
 		Short: "Create a new keystore key",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			if store.DoesNamedAccountExist(args[0]) {
+			if cmd.Flags().Changed("scheme") {
+				s, err := parsePQScheme(scheme)
+				if err != nil {
+					return err
+				}
+				return addPQKey(cmd, args[0], s)
+			}
+			if err := requireKeystoreDir(); err != nil {
+				return err
+			}
+			if store.DoesNamedAccountExist(args[0]) || store.NameExists(args[0]) {
 				return fmt.Errorf("account %s already exists", args[0])
 			}
 			passphrase, err := getPassphraseWithConfirm()
@@ -82,40 +107,57 @@ func keysSub() []*cobra.Command {
 				color.Red(seedPhraseWarning)
 				fmt.Println(acc.Mnemonic)
 			}
-			addr, _ := store.AddressFromAccountName(acc.Name)
+			addr, err := store.AddressFromAccountName(acc.Name)
+			if err != nil {
+				return err
+			}
 			fmt.Printf("Tron Address: %s\n", addr)
 			return nil
 		},
 	}
+	cmd.Flags().StringVar(&scheme, "scheme", "",
+		"create a TIP-899 post-quantum key instead of ECDSA: fn-dsa-512 or ml-dsa-44 "+
+			"(experimental, Nile only; fn-dsa-512 needs a tronctl-pq release build or a tronctl built with -tags falcon)")
+	return cmd
+}
 
-	cmdRemove := &cobra.Command{
+func keysRemoveCmd() *cobra.Command {
+	cmd := &cobra.Command{
 		Use:   "remove <ACCOUNT_NAME>",
 		Short: "Remove a key from the keystore",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			if err := account.RemoveAccount(args[0]); err != nil {
-				return err
-			}
-			return nil
+			return removeAccountByName(args[0], account.RemoveAccount)
 		},
 	}
+	return cmd
+}
 
-	cmdMnemonic := &cobra.Command{
+func keysMnemonicCmd() *cobra.Command {
+	cmd := &cobra.Command{
 		Use:   "mnemonic",
 		Short: "Compute the bip39 mnemonic for some input entropy",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			fmt.Println(mnemonic.Generate())
+			m, err := mnemonic.Generate()
+			if err != nil {
+				return err
+			}
+			fmt.Println(m)
 			return nil
 		},
 	}
+	return cmd
+}
 
-	cmdRecoverMnemonic := &cobra.Command{
-		Use:   "recover-from-mnemonic [ACCOUNT_NAME]",
+func keysRecoverMnemonicCmd() *cobra.Command {
+	cmd := &cobra.Command{
+		Use:   "recover-from-mnemonic <ACCOUNT_NAME>",
 		Short: "Recover account from mnemonic",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			if store.DoesNamedAccountExist(args[0]) {
-				return fmt.Errorf("account %s already exists", args[0])
+			// Account names are unique across ECDSA and PQ accounts.
+			if err := checkNewAccountName(args[0]); err != nil {
+				return err
 			}
 			passphrase, err := getPassphraseWithConfirm()
 			if err != nil {
@@ -129,8 +171,8 @@ func keysSub() []*cobra.Command {
 			scanner := bufio.NewScanner(os.Stdin)
 			scanner.Scan()
 			m := scanner.Text()
-			if !bip39.IsMnemonicValid(m) {
-				return fmt.Errorf("invalid mnemonic given")
+			if err := mnemonic.Validate(m); err != nil {
+				return err
 			}
 
 			fmt.Println("Enter mnemonic password [optional]")
@@ -144,13 +186,19 @@ func keysSub() []*cobra.Command {
 				return err
 			}
 			fmt.Println("Successfully recovered account from mnemonic!")
-			addr, _ := store.AddressFromAccountName(acc.Name)
+			addr, err := store.AddressFromAccountName(acc.Name)
+			if err != nil {
+				return err
+			}
 			fmt.Printf("Tron Address: %s\n", addr)
 			return nil
 		},
 	}
+	return cmd
+}
 
-	cmdImportKS := &cobra.Command{
+func keysImportKSCmd() *cobra.Command {
+	cmd := &cobra.Command{
 		Use:   "import-ks <KEYSTORE_FILE_PATH> [ACCOUNT_NAME]",
 		Args:  cobra.RangeArgs(1, 2),
 		Short: "Import an existing keystore key",
@@ -159,6 +207,24 @@ func keysSub() []*cobra.Command {
 			if len(args) == 2 {
 				userName = args[1]
 			}
+			data, err := readImportFile(args[0])
+			if err != nil {
+				return err
+			}
+			if isPQKeystore(data) {
+				return importPQKeystore(cmd, data, userName)
+			}
+			if err := requireKeystoreDir(); err != nil {
+				return err
+			}
+			// Account names are unique across ECDSA and PQ accounts.
+			if userName == "" {
+				if userName, err = generateImportName(); err != nil {
+					return err
+				}
+			} else if store.NameExists(userName) {
+				return fmt.Errorf("account %s already exists", userName)
+			}
 			passphrase, err := getPassphrase()
 			if err != nil {
 				return err
@@ -166,22 +232,39 @@ func keysSub() []*cobra.Command {
 			name, err := account.ImportKeyStore(args[0], userName, passphrase)
 			if !quietImport && err == nil {
 				fmt.Printf("Imported keystore given account alias of `%s`\n", name)
-				addr, _ := store.AddressFromAccountName(name)
+				addr, err := store.AddressFromAccountName(name)
+				if err != nil {
+					return err
+				}
 				fmt.Printf("Tron Address: %s\n", addr)
 			}
 			return err
 		},
 	}
-	cmdImportKS.Flags().BoolVar(&quietImport, "quiet", false, "do not print out imported account name")
+	cmd.Flags().BoolVar(&quietImport, "quiet", false, "do not print out imported account name")
+	return cmd
+}
 
-	cmdImportPK := &cobra.Command{
+func keysImportPKCmd() *cobra.Command {
+	cmd := &cobra.Command{
 		Use:   "import-private-key <secp256k1_PRIVATE_KEY> [ACCOUNT_NAME]",
 		Short: "Import an existing keystore key (only accept secp256k1 private keys)",
 		Args:  cobra.RangeArgs(1, 2),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			userName := ""
+			// Account names are unique across ECDSA and PQ accounts, so
+			// pick or check the name here: account.ImportFromPrivateKey
+			// only sees ECDSA accounts.
+			var userName string
 			if len(args) == 2 {
 				userName = args[1]
+				if err := checkNewAccountName(userName); err != nil {
+					return err
+				}
+			} else {
+				var err error
+				if userName, err = generateImportName(); err != nil {
+					return err
+				}
 			}
 			passphrase, err := getPassphrase()
 			if err != nil {
@@ -190,20 +273,29 @@ func keysSub() []*cobra.Command {
 			name, err := account.ImportFromPrivateKey(args[0], userName, passphrase)
 			if !quietImport && err == nil {
 				fmt.Printf("Imported keystore given account alias of `%s`\n", name)
-				addr, _ := store.AddressFromAccountName(name)
+				addr, err := store.AddressFromAccountName(name)
+				if err != nil {
+					return err
+				}
 				fmt.Printf("Tron Address: %s\n", addr)
 			}
 			return err
 		},
 	}
-	cmdImportPK.Flags().BoolVar(&quietImport, "quiet", false, "do not print out imported account name")
+	cmd.Flags().BoolVar(&quietImport, "quiet", false, "do not print out imported account name")
+	return cmd
+}
 
-	cmdExportPK := &cobra.Command{
+func keysExportPKCmd() *cobra.Command {
+	cmd := &cobra.Command{
 		Use:     "export-private-key <ACCOUNT_ADDRESS>",
 		Short:   "Export the secp256k1 private key",
 		Args:    cobra.ExactArgs(1),
 		PreRunE: validateAddress,
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if err := refusePQPrivateKeyExport(addr.address); err != nil {
+				return err
+			}
 			passphrase, err := getPassphrase()
 			if err != nil {
 				return err
@@ -211,13 +303,28 @@ func keysSub() []*cobra.Command {
 			return account.ExportPrivateKey(addr.address, passphrase)
 		},
 	}
+	return cmd
+}
 
-	cmdExportKS := &cobra.Command{
+func keysExportKSCmd() *cobra.Command {
+	cmd := &cobra.Command{
 		Use:     "export-ks <ACCOUNT_ADDRESS> <OUTPUT_DIRECTORY>",
 		Short:   "Export the keystore file contents",
 		Args:    cobra.ExactArgs(2),
 		PreRunE: validateAddress,
 		RunE: func(cmd *cobra.Command, args []string) error {
+			pqAcct, isPQ, err := lookupPQAccount(addr.address)
+			if err != nil {
+				return err
+			}
+			if isPQ {
+				file, err := exportPQKeystore(pqAcct, args[1])
+				if err != nil {
+					return err
+				}
+				_, _ = fmt.Fprintln(cmd.OutOrStdout(), "Exported keystore to", file)
+				return nil
+			}
 			passphrase, err := getPassphrase()
 			if err != nil {
 				return err
@@ -229,28 +336,34 @@ func keysSub() []*cobra.Command {
 			return e
 		},
 	}
+	return cmd
+}
 
-	randomPrivateKey := &cobra.Command{
+func keysRandomPKCmd() *cobra.Command {
+	cmd := &cobra.Command{
 		Use:   "random-pk",
 		Short: "export a random private key",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			key, err := bip39.NewEntropy(256)
+			privateKey, err := keys.GenerateKey()
 			if err != nil {
 				return err
 			}
-			fmt.Println(hex.EncodeToString(key))
+			fmt.Println(hex.EncodeToString(privateKey.Serialize()))
 			return nil
 		},
 	}
+	return cmd
+}
 
-	addressFromPrivateKey := &cobra.Command{
+func keysAddressPKCmd() *cobra.Command {
+	cmd := &cobra.Command{
 		Use:   "address-pk",
 		Short: "export address from private key",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			fmt.Println("Enter privete key hex format:")
-			data, err := terminal.ReadPassword(int(os.Stdin.Fd()))
+			fmt.Println("Enter private key hex format:")
+			data, err := term.ReadPassword(int(os.Stdin.Fd()))
 			if err != nil {
 				return err
 			}
@@ -261,21 +374,37 @@ func keysSub() []*cobra.Command {
 				return err
 			}
 
-			if len(privateKeyBytes) != common.Secp256k1PrivateKeyBytesLength {
-				return common.ErrBadKeyLength
+			// Same checks as import-private-key: 32 bytes, in [1, n-1].
+			sk, err := keys.GetPrivateKeyFromBytes(privateKeyBytes)
+			if err != nil {
+				return err
 			}
-
-			// btcec.PrivKeyFromBytes only returns a secret key and public key
-			sk, _ := btcec.PrivKeyFromBytes(privateKeyBytes)
+			defer keys.ZeroPrivateKey(sk)
 
 			addr := address.PubkeyToAddress(*sk.PubKey().ToECDSA())
 			fmt.Println(addr)
 			return nil
 		},
 	}
+	return cmd
+}
 
-	return []*cobra.Command{cmdList, cmdLocation, cmdAdd, cmdRemove, cmdMnemonic, cmdRecoverMnemonic, cmdImportKS, cmdImportPK,
-		cmdExportKS, cmdExportPK, randomPrivateKey, addressFromPrivateKey}
+func keysSub() []*cobra.Command {
+	return []*cobra.Command{
+		keysListCmd(),
+		keysLocationCmd(),
+		keysAddCmd(),
+		keysRemoveCmd(),
+		keysMnemonicCmd(),
+		keysRecoverMnemonicCmd(),
+		keysImportKSCmd(),
+		keysImportToolkitCmd(),
+		keysImportPKCmd(),
+		keysExportKSCmd(),
+		keysExportPKCmd(),
+		keysRandomPKCmd(),
+		keysAddressPKCmd(),
+	}
 }
 
 func init() {
@@ -284,8 +413,7 @@ func init() {
 		Short: "Add or view local private keys",
 		Long:  "Manage your local keys",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			cmd.Help()
-			return nil
+			return cmd.Help()
 		},
 	}
 

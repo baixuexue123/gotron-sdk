@@ -1,129 +1,173 @@
 package account
 
 import (
-	"encoding/hex"
 	"fmt"
 	"io"
-	"io/ioutil"
 	"os"
 	"path/filepath"
 	"strings"
 
-	"github.com/mitchellh/go-homedir"
-
-	"github.com/btcsuite/btcd/btcec/v2"
 	mapset "github.com/deckarep/golang-set"
-	"github.com/fbsobreira/gotron-sdk/pkg/common"
+	"github.com/fbsobreira/gotron-sdk/pkg/keys"
 	"github.com/fbsobreira/gotron-sdk/pkg/keystore"
 	"github.com/fbsobreira/gotron-sdk/pkg/mnemonic"
 	"github.com/fbsobreira/gotron-sdk/pkg/store"
 )
 
-// ImportFromPrivateKey allows import of an ECDSA private key
+// ImportFromPrivateKey imports an ECDSA private key (hex string) into the local keystore under the given name.
 func ImportFromPrivateKey(privateKey, name, passphrase string) (string, error) {
+	// Fail before any name check: without a resolvable keystore folder every
+	// valid name counts as taken, so the generated-name loop would never end.
+	if store.DefaultLocation() == "" {
+		return "", errNoConfigDir
+	}
 	privateKey = strings.TrimPrefix(privateKey, "0x")
 
 	if name == "" {
-		name = generateName() + "-imported"
-		for store.DoesNamedAccountExist(name) {
-			name = generateName() + "-imported"
+		base, err := generateName()
+		if err != nil {
+			return "", fmt.Errorf("generate account name: %w", err)
 		}
-	} else if store.DoesNamedAccountExist(name) {
-		return "", fmt.Errorf("account %s already exists", name)
+		name = base + "-imported"
+		for nameTaken(DefaultStore(), name) {
+			base, err = generateName()
+			if err != nil {
+				return "", fmt.Errorf("generate account name: %w", err)
+			}
+			name = base + "-imported"
+		}
+	} else {
+		if err := store.ValidateAccountName(name); err != nil {
+			return "", err
+		}
+		// Names are unique across ECDSA and post-quantum accounts.
+		if nameTaken(DefaultStore(), name) {
+			return "", fmt.Errorf("account %s already exists", name)
+		}
 	}
 
-	privateKeyBytes, err := hex.DecodeString(privateKey)
+	// private key from bytes
+	sk, err := keys.GetPrivateKeyFromHex(privateKey)
 	if err != nil {
 		return "", err
 	}
-	if len(privateKeyBytes) != common.Secp256k1PrivateKeyBytesLength {
-		return "", common.ErrBadKeyLength
-	}
 
-	// btcec.PrivKeyFromBytes only returns a secret key and public key
-	sk, _ := btcec.PrivKeyFromBytes(privateKeyBytes)
 	ks := store.FromAccountName(name)
+	if ks == nil {
+		return "", fmt.Errorf("open keystore for %s: %w", name, errNoConfigDir)
+	}
+	defer ks.Close()
+	defer keys.ZeroPrivateKey(sk)
 	_, err = ks.ImportECDSA(sk.ToECDSA(), passphrase)
 	return name, err
 }
 
-func generateName() string {
-	words := strings.Split(mnemonic.Generate(), " ")
+func generateName() (string, error) {
+	m, err := mnemonic.Generate()
+	if err != nil {
+		return "", err
+	}
+	words := strings.Split(m, " ")
 	existingAccounts := mapset.NewSet()
-	for a := range store.LocalAccounts() {
+	for _, a := range store.LocalAccounts() {
 		existingAccounts.Add(a)
 	}
-	foundName := false
-	acct := ""
+
 	i := 0
 	for {
-		if foundName {
-			break
-		}
-		if i == len(words)-1 {
-			words = strings.Split(mnemonic.Generate(), " ")
+		if i >= len(words) {
+			m, err = mnemonic.Generate()
+			if err != nil {
+				return "", err
+			}
+			words = strings.Split(m, " ")
+			i = 0
 		}
 		candidate := words[i]
 		if !existingAccounts.Contains(candidate) {
-			foundName = true
-			acct = candidate
-			break
+			return candidate, nil
 		}
+		i++
 	}
-	return acct
 }
 
 func writeToFile(path string, data string) error {
-	currDir, _ := os.Getwd()
 	path, err := filepath.Abs(path)
 	if err != nil {
 		return err
 	}
-	os.MkdirAll(filepath.Dir(path), 0777)
-	os.Chdir(filepath.Dir(path))
-	file, err := os.Create(filepath.Base(path))
+	err = os.MkdirAll(filepath.Dir(path), 0700)
 	if err != nil {
 		return err
 	}
-	defer file.Close()
-
+	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0600)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = file.Close() }()
 	_, err = io.WriteString(file, data)
 	if err != nil {
 		return err
 	}
-	os.Chdir(currDir)
 	return file.Sync()
 }
 
-// ImportKeyStore imports a keystore along with a password
+// ImportKeyStore imports an encrypted keystore JSON file into the local account store.
 func ImportKeyStore(keyPath, name, passphrase string) (string, error) {
+	// Fail before any name check: without a resolvable keystore folder every
+	// valid name counts as taken, so the generated-name loop would never end.
+	if store.DefaultLocation() == "" {
+		return "", errNoConfigDir
+	}
 	keyPath, err := filepath.Abs(keyPath)
 	if err != nil {
 		return "", err
 	}
-	keyJSON, readError := ioutil.ReadFile(keyPath)
+	keyJSON, readError := os.ReadFile(keyPath)
 	if readError != nil {
 		return "", readError
 	}
 	if name == "" {
-		name = generateName() + "-imported"
-		for store.DoesNamedAccountExist(name) {
-			name = generateName() + "-imported"
+		base, err := generateName()
+		if err != nil {
+			return "", fmt.Errorf("generate account name: %w", err)
 		}
-	} else if store.DoesNamedAccountExist(name) {
-		return "", fmt.Errorf("account %s already exists", name)
+		name = base + "-imported"
+		for nameTaken(DefaultStore(), name) {
+			base, err = generateName()
+			if err != nil {
+				return "", fmt.Errorf("generate account name: %w", err)
+			}
+			name = base + "-imported"
+		}
+	} else {
+		if err := store.ValidateAccountName(name); err != nil {
+			return "", err
+		}
+		// Names are unique across ECDSA and post-quantum accounts.
+		if nameTaken(DefaultStore(), name) {
+			return "", fmt.Errorf("account %s already exists", name)
+		}
 	}
+
 	key, err := keystore.DecryptKey(keyJSON, passphrase)
 	if err != nil {
 		return "", err
 	}
+	// Only the address is needed; the file is copied as it is.
+	defer keys.ZeroECDSAKey(key.PrivateKey)
 
-	hasAddress := store.FromAddress(key.Address.String()) != nil
-	if hasAddress {
+	if existingKs := store.FromAddress(key.Address.String()); existingKs != nil {
+		existingKs.Close()
 		return "", fmt.Errorf("address %s already exists in keystore", key.Address.String())
 	}
-	uDir, _ := homedir.Dir()
-	newPath := filepath.Join(uDir, common.DefaultConfigDirName, common.DefaultConfigAccountAliasesDirName, name, filepath.Base(keyPath))
+	// create home dir if it doesn't exist
+	store.InitConfigDir()
+	// An empty location would make the path relative to the current directory.
+	if store.DefaultLocation() == "" {
+		return "", errNoConfigDir
+	}
+	newPath := filepath.Join(store.DefaultLocation(), name, filepath.Base(keyPath))
 	err = writeToFile(newPath, string(keyJSON))
 	if err != nil {
 		return "", err

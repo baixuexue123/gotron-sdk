@@ -1,0 +1,47 @@
+name: Tests
+
+on:
+  push:
+    branches: [ master, develop ]
+  pull_request:
+    branches: [ master, develop ]
+  workflow_call:
+
+
+jobs:
+  test:
+    name: Test (Go ${{ matrix.go-version }})
+    runs-on: ubuntu-latest
+    # Pin the toolchain to the matrix version. Without this, a `toolchain`
+    # directive or a higher `go` line would silently upgrade every job to the
+    # same Go release, making the matrix test one version instead of several.
+    env:
+      GOTOOLCHAIN: local
+    strategy:
+      fail-fast: false
+      matrix:
+        go-version: ['1.25', '1.26']
+    steps:
+      - name: Check out code
+        uses: actions/checkout@v6
+
+      - name: Set up Go
+        uses: actions/setup-go@v6
+        with:
+          go-version: ${{ matrix.go-version }}
+          cache: true
+
+      - name: Get dependencies
+        run: go mod download
+
+      - name: Run tests
+        run: |
+          mapfile -t pkgs < <(go list ./... | grep -v -E '/pkg/proto/')
+          go test -race -shuffle=on -coverprofile=coverage.out -covermode=atomic "${pkgs[@]}"
+
+      - name: Upload coverage to Codecov
+        if: matrix.go-version == '1.26'
+        uses: codecov/codecov-action@v5
+        with:
+          files: coverage.out
+          fail_ci_if_error: false

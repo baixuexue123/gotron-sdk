@@ -1,15 +1,15 @@
+// Package cmd provides CLI subcommands for the tronctl command-line tool.
 package cmd
 
 import (
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"math"
 	"strconv"
 	"strings"
 
 	"github.com/fbsobreira/gotron-sdk/pkg/address"
-	"github.com/fbsobreira/gotron-sdk/pkg/client/transaction"
 	"github.com/fbsobreira/gotron-sdk/pkg/common"
 	"github.com/fbsobreira/gotron-sdk/pkg/keystore"
 	"github.com/fbsobreira/gotron-sdk/pkg/proto/core"
@@ -23,16 +23,32 @@ var (
 	resourcesDelegate string
 	voteList          []string
 	permissionList    []string
+	useFixedLength    bool
+	hashMessage       bool
 )
 
-func accountSub() []*cobra.Command {
-	cmdBalance := &cobra.Command{
+func accountBalanceCmd() *cobra.Command {
+	cmd := &cobra.Command{
 		Use:     "balance <ACCOUNT_NAME>",
 		Short:   "Check account balance",
 		Long:    "Query for the latest account balance given Address",
 		Args:    cobra.ExactArgs(1),
 		PreRunE: validateAddress,
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if balanceDetails {
+				acc, err := conn.GetAccountDetailed(addr.String())
+				if err != nil {
+					return err
+				}
+
+				if noPrettyOutput {
+					fmt.Println(acc)
+					return nil
+				}
+
+				return printJSON(cmd, acc)
+			}
+
 			acc, err := conn.GetAccount(addr.String())
 			if err != nil {
 				return err
@@ -55,14 +71,15 @@ func accountSub() []*cobra.Command {
 			result["allowance"] = float64(acc.GetAllowance()) / 1000000
 			result["rewards"] = float64(rewards) / 1000000
 
-			asJSON, _ := json.Marshal(result)
-			fmt.Println(common.JSONPrettyFormat(string(asJSON)))
-			return nil
+			return printJSON(cmd, result)
 		},
 	}
-	cmdBalance.Flags().BoolVar(&balanceDetails, "details", false, "")
+	cmd.Flags().BoolVar(&balanceDetails, "details", false, "show detailed account information")
+	return cmd
+}
 
-	cmdActivate := &cobra.Command{
+func accountActivateCmd() *cobra.Command {
+	return &cobra.Command{
 		Use:     "activate <ADDRESS_TO_ACTIVATE>",
 		Short:   "activate an address",
 		Args:    cobra.ExactArgs(1),
@@ -76,18 +93,11 @@ func accountSub() []*cobra.Command {
 				return err
 			}
 
-			var ctrlr *transaction.Controller
-			if useLedgerWallet {
-				account := keystore.Account{Address: signerAddress.GetAddress()}
-				ctrlr = transaction.NewController(conn, nil, &account, tx.Transaction, opts)
-			} else {
-				ks, acct, err := store.UnlockedKeystore(signerAddress.String(), passphrase)
-				if err != nil {
-					return err
-				}
-				ctrlr = transaction.NewController(conn, ks, acct, tx.Transaction, opts)
+			ctrlr, err := newController(signerAddress, tx.Transaction)
+			if err != nil {
+				return err
 			}
-			if err = ctrlr.ExecuteTransaction(); err != nil {
+			if stop, err := executeOrDryRun(cmd, ctrlr); err != nil || stop {
 				return err
 			}
 
@@ -98,21 +108,21 @@ func accountSub() []*cobra.Command {
 
 			result := make(map[string]interface{})
 			result["txID"] = common.BytesToHexString(tx.GetTxid())
-			result["blockNumber"] = ctrlr.Receipt.BlockNumber
-			result["message"] = string(ctrlr.Result.Message)
+			result["blockNumber"] = ctrlr.Receipt.GetBlockNumber()
+			result["message"] = string(ctrlr.Result.GetMessage())
 			result["receipt"] = map[string]interface{}{
-				"fee":      ctrlr.Receipt.Fee,
-				"netFee":   ctrlr.Receipt.Receipt.NetFee,
-				"netUsage": ctrlr.Receipt.Receipt.NetUsage,
+				"fee":      ctrlr.Receipt.GetFee(),
+				"netFee":   ctrlr.Receipt.GetReceipt().GetNetFee(),
+				"netUsage": ctrlr.Receipt.GetReceipt().GetNetUsage(),
 			}
 
-			asJSON, _ := json.Marshal(result)
-			fmt.Println(common.JSONPrettyFormat(string(asJSON)))
-			return nil
+			return printJSON(cmd, result)
 		},
 	}
+}
 
-	cmdSend := &cobra.Command{
+func accountSendCmd() *cobra.Command {
+	return &cobra.Command{
 		Use:     "send <ADDRESS_TO> <AMOUNT>",
 		Short:   "send TRX to an address",
 		Args:    cobra.ExactArgs(2),
@@ -122,28 +132,20 @@ func accountSub() []*cobra.Command {
 				return fmt.Errorf("no signer specified")
 			}
 			// get amount
-			value, err := strconv.ParseFloat(args[1], 64)
+			valueInt, err := parseTRXArg(args[1], "AMOUNT")
 			if err != nil {
 				return err
 			}
-			valueInt := int64(value * math.Pow10(6))
 			tx, err := conn.Transfer(signerAddress.String(), addr.String(), valueInt)
 			if err != nil {
 				return err
 			}
 
-			var ctrlr *transaction.Controller
-			if useLedgerWallet {
-				account := keystore.Account{Address: signerAddress.GetAddress()}
-				ctrlr = transaction.NewController(conn, nil, &account, tx.Transaction, opts)
-			} else {
-				ks, acct, err := store.UnlockedKeystore(signerAddress.String(), passphrase)
-				if err != nil {
-					return err
-				}
-				ctrlr = transaction.NewController(conn, ks, acct, tx.Transaction, opts)
+			ctrlr, err := newController(signerAddress, tx.Transaction)
+			if err != nil {
+				return err
 			}
-			if err = ctrlr.ExecuteTransaction(); err != nil {
+			if stop, err := executeOrDryRun(cmd, ctrlr); err != nil || stop {
 				return err
 			}
 
@@ -155,25 +157,25 @@ func accountSub() []*cobra.Command {
 			result := make(map[string]interface{})
 			result["from"] = signerAddress.String()
 			result["to"] = addr.String()
-			result["amount"] = value
+			result["amount"] = json.Number(common.FormatAmount(valueInt, common.AmountDecimalPoint))
 			result["txID"] = common.BytesToHexString(tx.GetTxid())
-			result["blockNumber"] = ctrlr.Receipt.BlockNumber
-			result["message"] = string(ctrlr.Result.Message)
+			result["blockNumber"] = ctrlr.Receipt.GetBlockNumber()
+			result["message"] = string(ctrlr.Result.GetMessage())
 			result["receipt"] = map[string]interface{}{
-				"fee":      ctrlr.Receipt.Fee,
-				"netFee":   ctrlr.Receipt.Receipt.NetFee,
-				"netUsage": ctrlr.Receipt.Receipt.NetUsage,
+				"fee":      ctrlr.Receipt.GetFee(),
+				"netFee":   ctrlr.Receipt.GetReceipt().GetNetFee(),
+				"netUsage": ctrlr.Receipt.GetReceipt().GetNetUsage(),
 			}
 
-			asJSON, _ := json.Marshal(result)
-			fmt.Println(common.JSONPrettyFormat(string(asJSON)))
-			return nil
+			return printJSON(cmd, result)
 		},
 	}
+}
 
-	cmdAddress := &cobra.Command{
+func accountAddressCmd() *cobra.Command {
+	return &cobra.Command{
 		Use:   "address [ACC_NAME]",
-		Short: "retrive address of account by name",
+		Short: "retrieve address of account by name",
 		Args:  cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			address := ""
@@ -197,13 +199,13 @@ func accountSub() []*cobra.Command {
 			result := make(map[string]interface{})
 			result["address"] = address
 
-			asJSON, _ := json.Marshal(result)
-			fmt.Println(common.JSONPrettyFormat(string(asJSON)))
-			return nil
+			return printJSON(cmd, result)
 		},
 	}
+}
 
-	cmdInfo := &cobra.Command{
+func accountInfoCmd() *cobra.Command {
+	return &cobra.Command{
 		Use:     "info <ACCOUNT_NAME>",
 		Short:   "Check account resources",
 		Args:    cobra.ExactArgs(1),
@@ -219,13 +221,13 @@ func accountSub() []*cobra.Command {
 				return nil
 			}
 
-			asJSON, _ := json.Marshal(acc)
-			fmt.Println(common.JSONPrettyFormat(string(asJSON)))
-			return nil
+			return printJSON(cmd, acc)
 		},
 	}
+}
 
-	cmdWithdraw := &cobra.Command{
+func accountWithdrawCmd() *cobra.Command {
+	return &cobra.Command{
 		Use:   "withdraw",
 		Short: "claim rewards",
 		Args:  cobra.NoArgs,
@@ -239,18 +241,11 @@ func accountSub() []*cobra.Command {
 				return err
 			}
 
-			var ctrlr *transaction.Controller
-			if useLedgerWallet {
-				account := keystore.Account{Address: signerAddress.GetAddress()}
-				ctrlr = transaction.NewController(conn, nil, &account, tx.Transaction, opts)
-			} else {
-				ks, acct, err := store.UnlockedKeystore(signerAddress.String(), passphrase)
-				if err != nil {
-					return err
-				}
-				ctrlr = transaction.NewController(conn, ks, acct, tx.Transaction, opts)
+			ctrlr, err := newController(signerAddress, tx.Transaction)
+			if err != nil {
+				return err
 			}
-			if err = ctrlr.ExecuteTransaction(); err != nil {
+			if stop, err := executeOrDryRun(cmd, ctrlr); err != nil || stop {
 				return err
 			}
 
@@ -260,38 +255,36 @@ func accountSub() []*cobra.Command {
 			}
 
 			result := make(map[string]interface{})
-			result["address"] = addr.String()
+			result["address"] = signerAddress.String()
 			result["txID"] = common.BytesToHexString(tx.GetTxid())
-			result["amount"] = addr.String()
-			result["blockNumber"] = ctrlr.Receipt.BlockNumber
-			result["message"] = string(ctrlr.Result.Message)
-			result["amount"] = float64(ctrlr.Receipt.WithdrawAmount) / 1000000
+			result["blockNumber"] = ctrlr.Receipt.GetBlockNumber()
+			result["message"] = string(ctrlr.Result.GetMessage())
+			result["amount"] = float64(ctrlr.Receipt.GetWithdrawAmount()) / 1000000
 			result["receipt"] = map[string]interface{}{
-				"fee":      ctrlr.Receipt.Fee,
-				"netFee":   ctrlr.Receipt.Receipt.NetFee,
-				"netUsage": ctrlr.Receipt.Receipt.NetUsage,
+				"fee":      ctrlr.Receipt.GetFee(),
+				"netFee":   ctrlr.Receipt.GetReceipt().GetNetFee(),
+				"netUsage": ctrlr.Receipt.GetReceipt().GetNetUsage(),
 			}
-			asJSON, _ := json.Marshal(result)
-			fmt.Println(common.JSONPrettyFormat(string(asJSON)))
-			return nil
+			return printJSON(cmd, result)
 		},
 	}
+}
 
-	cmdFreeze := &cobra.Command{
+func accountFreezeCmd() *cobra.Command {
+	cmd := &cobra.Command{
 		Use:   "freeze <AMOUNT>",
 		Short: "Freeze TRX to gain resources",
-		Long:  "Freeze TRX to gain BW(default)/Energy. User can also delegate to another acccount ",
+		Long:  "Freeze TRX to gain BW(default)/Energy. User can also delegate to another account",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if signerAddress.String() == "" {
 				return fmt.Errorf("no signer specified")
 			}
 			// get amount
-			value, err := strconv.ParseFloat(args[0], 64)
+			valueInt, err := parseTRXArg(args[0], "AMOUNT")
 			if err != nil {
 				return err
 			}
-			valueInt := int64(value * math.Pow10(6))
 
 			delegateTo := ""
 			if len(resourcesDelegate) > 0 {
@@ -319,18 +312,11 @@ func accountSub() []*cobra.Command {
 				return err
 			}
 
-			var ctrlr *transaction.Controller
-			if useLedgerWallet {
-				account := keystore.Account{Address: signerAddress.GetAddress()}
-				ctrlr = transaction.NewController(conn, nil, &account, tx.Transaction, opts)
-			} else {
-				ks, acct, err := store.UnlockedKeystore(signerAddress.String(), passphrase)
-				if err != nil {
-					return err
-				}
-				ctrlr = transaction.NewController(conn, ks, acct, tx.Transaction, opts)
+			ctrlr, err := newController(signerAddress, tx.Transaction)
+			if err != nil {
+				return err
 			}
-			if err = ctrlr.ExecuteTransaction(); err != nil {
+			if stop, err := executeOrDryRun(cmd, ctrlr); err != nil || stop {
 				return err
 			}
 
@@ -343,25 +329,26 @@ func accountSub() []*cobra.Command {
 			result["from"] = signerAddress.String()
 			result["Type"] = rType.String()
 			result["Delegate"] = resourcesDelegate
-			result["amount"] = value
+			result["amount"] = json.Number(common.FormatAmount(valueInt, common.AmountDecimalPoint))
 			result["txID"] = common.BytesToHexString(tx.GetTxid())
-			result["blockNumber"] = ctrlr.Receipt.BlockNumber
-			result["message"] = string(ctrlr.Result.Message)
+			result["blockNumber"] = ctrlr.Receipt.GetBlockNumber()
+			result["message"] = string(ctrlr.Result.GetMessage())
 			result["receipt"] = map[string]interface{}{
-				"fee":      ctrlr.Receipt.Fee,
-				"netFee":   ctrlr.Receipt.Receipt.NetFee,
-				"netUsage": ctrlr.Receipt.Receipt.NetUsage,
+				"fee":      ctrlr.Receipt.GetFee(),
+				"netFee":   ctrlr.Receipt.GetReceipt().GetNetFee(),
+				"netUsage": ctrlr.Receipt.GetReceipt().GetNetUsage(),
 			}
 
-			asJSON, _ := json.Marshal(result)
-			fmt.Println(common.JSONPrettyFormat(string(asJSON)))
-			return nil
+			return printJSON(cmd, result)
 		},
 	}
-	cmdFreeze.Flags().IntVarP(&resourcesType, "type", "t", 0, "0 - Bandwidth / 1 - Energy")
-	cmdFreeze.Flags().StringVar(&resourcesDelegate, "delegate", "", "Delegate to address")
+	cmd.Flags().IntVarP(&resourcesType, "type", "t", 0, "0 - Bandwidth / 1 - Energy")
+	cmd.Flags().StringVar(&resourcesDelegate, "delegate", "", "Delegate to address")
+	return cmd
+}
 
-	cmdVote := &cobra.Command{
+func accountVoteCmd() *cobra.Command {
+	cmd := &cobra.Command{
 		Use:   "vote",
 		Short: "vote for witnesses",
 		Args:  cobra.NoArgs,
@@ -376,13 +363,13 @@ func accountSub() []*cobra.Command {
 				if len(voteKeyValue) != 2 {
 					return fmt.Errorf("invalid vote %s", voteKeyValue)
 				}
-				if votes[voteKeyValue[0]] > 0 {
-					return fmt.Errorf("vote colision %s:%d -> %s", voteKeyValue[0], votes[voteKeyValue[0]], vote)
-				}
-				// check addres fromat
+				// check address format
 				wAddress, err := address.Base58ToAddress(voteKeyValue[0])
 				if err != nil {
 					return fmt.Errorf("invalid address %s. %+v", voteKeyValue[0], err)
+				}
+				if existing, ok := votes[wAddress.String()]; ok {
+					return fmt.Errorf("vote collision %s:%d -> %s", voteKeyValue[0], existing, vote)
 				}
 				// check vote count
 				voteCount, err := strconv.ParseInt(voteKeyValue[1], 10, 64)
@@ -397,18 +384,11 @@ func accountSub() []*cobra.Command {
 				return err
 			}
 
-			var ctrlr *transaction.Controller
-			if useLedgerWallet {
-				account := keystore.Account{Address: signerAddress.GetAddress()}
-				ctrlr = transaction.NewController(conn, nil, &account, tx.Transaction, opts)
-			} else {
-				ks, acct, err := store.UnlockedKeystore(signerAddress.String(), passphrase)
-				if err != nil {
-					return err
-				}
-				ctrlr = transaction.NewController(conn, ks, acct, tx.Transaction, opts)
+			ctrlr, err := newController(signerAddress, tx.Transaction)
+			if err != nil {
+				return err
 			}
-			if err = ctrlr.ExecuteTransaction(); err != nil {
+			if stop, err := executeOrDryRun(cmd, ctrlr); err != nil || stop {
 				return err
 			}
 
@@ -421,22 +401,23 @@ func accountSub() []*cobra.Command {
 			result["txID"] = common.BytesToHexString(tx.GetTxid())
 			result["from"] = signerAddress.String()
 			result["votes"] = votes
-			result["blockNumber"] = ctrlr.Receipt.BlockNumber
-			result["message"] = string(ctrlr.Result.Message)
+			result["blockNumber"] = ctrlr.Receipt.GetBlockNumber()
+			result["message"] = string(ctrlr.Result.GetMessage())
 			result["receipt"] = map[string]interface{}{
-				"fee":      ctrlr.Receipt.Fee,
-				"netFee":   ctrlr.Receipt.Receipt.NetFee,
-				"netUsage": ctrlr.Receipt.Receipt.NetUsage,
+				"fee":      ctrlr.Receipt.GetFee(),
+				"netFee":   ctrlr.Receipt.GetReceipt().GetNetFee(),
+				"netUsage": ctrlr.Receipt.GetReceipt().GetNetUsage(),
 			}
 
-			asJSON, _ := json.Marshal(result)
-			fmt.Println(common.JSONPrettyFormat(string(asJSON)))
-			return nil
+			return printJSON(cmd, result)
 		},
 	}
-	cmdVote.Flags().StringSliceVar(&voteList, "wv", []string{}, "witness1:vote1,witness2:vote2")
+	cmd.Flags().StringSliceVar(&voteList, "wv", []string{}, "witness1:vote1,witness2:vote2")
+	return cmd
+}
 
-	cmdPermission := &cobra.Command{
+func accountPermissionCmd() *cobra.Command {
+	cmd := &cobra.Command{
 		Use:   "permission",
 		Short: "Update account permission",
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -570,18 +551,11 @@ func accountSub() []*cobra.Command {
 				return err
 			}
 
-			var ctrlr *transaction.Controller
-			if useLedgerWallet {
-				account := keystore.Account{Address: signerAddress.GetAddress()}
-				ctrlr = transaction.NewController(conn, nil, &account, tx.Transaction, opts)
-			} else {
-				ks, acct, err := store.UnlockedKeystore(signerAddress.String(), passphrase)
-				if err != nil {
-					return err
-				}
-				ctrlr = transaction.NewController(conn, ks, acct, tx.Transaction, opts)
+			ctrlr, err := newController(signerAddress, tx.Transaction)
+			if err != nil {
+				return err
 			}
-			if err = ctrlr.ExecuteTransaction(); err != nil {
+			if stop, err := executeOrDryRun(cmd, ctrlr); err != nil || stop {
 				return err
 			}
 
@@ -593,26 +567,154 @@ func accountSub() []*cobra.Command {
 			result := make(map[string]interface{})
 			result["from"] = signerAddress.String()
 			result["txID"] = common.BytesToHexString(tx.GetTxid())
-			result["blockNumber"] = ctrlr.Receipt.BlockNumber
-			result["message"] = string(ctrlr.Result.Message)
+			result["blockNumber"] = ctrlr.Receipt.GetBlockNumber()
+			result["message"] = string(ctrlr.Result.GetMessage())
 			result["receipt"] = map[string]interface{}{
-				"fee":      ctrlr.Receipt.Fee,
-				"netFee":   ctrlr.Receipt.Receipt.NetFee,
-				"netUsage": ctrlr.Receipt.Receipt.NetUsage,
+				"fee":      ctrlr.Receipt.GetFee(),
+				"netFee":   ctrlr.Receipt.GetReceipt().GetNetFee(),
+				"netUsage": ctrlr.Receipt.GetReceipt().GetNetUsage(),
 			}
 
-			asJSON, _ := json.Marshal(result)
-			fmt.Println(common.JSONPrettyFormat(string(asJSON)))
-			return nil
+			return printJSON(cmd, result)
 		},
 	}
 
-	cmdPermission.Flags().StringSliceVar(&permissionList, "allow", []string{}, "TYPE:THRESHOLD:ADDRESS1-WEIGHT+ADDRESS2-WEIGHT")
+	cmd.Flags().StringSliceVar(&permissionList, "allow", []string{}, "TYPE:THRESHOLD:ADDRESS1-WEIGHT+ADDRESS2-WEIGHT")
+	return cmd
+}
 
-	var useFixedLength bool
-	var hashMessage bool
+func accountFreezeV2Cmd() *cobra.Command {
+	cmd := &cobra.Command{
+		Use:   "freezeV2 <AMOUNT>",
+		Short: "Freeze TRX to gain resources (Stake 2.0)",
+		Long:  "Freeze TRX using Stake 2.0 to gain BW(default)/Energy",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if signerAddress.String() == "" {
+				return fmt.Errorf("no signer specified")
+			}
+			// get amount
+			valueInt, err := parseTRXArg(args[0], "AMOUNT")
+			if err != nil {
+				return err
+			}
 
-	cmdSign := &cobra.Command{
+			rType := core.ResourceCode_BANDWIDTH
+			if resourcesType == 1 {
+				rType = core.ResourceCode_ENERGY
+			} else if resourcesType != 0 {
+				return fmt.Errorf("invalid resource. Use 0 for Bandwidth or 1 for Energy")
+			}
+
+			tx, err := conn.FreezeBalanceV2(
+				signerAddress.String(),
+				rType,
+				valueInt,
+			)
+			if err != nil {
+				return err
+			}
+
+			ctrlr, err := newController(signerAddress, tx.Transaction)
+			if err != nil {
+				return err
+			}
+			if stop, err := executeOrDryRun(cmd, ctrlr); err != nil || stop {
+				return err
+			}
+
+			if noPrettyOutput {
+				fmt.Println(tx, ctrlr.Receipt, ctrlr.Result)
+				return nil
+			}
+
+			result := make(map[string]interface{})
+			result["from"] = signerAddress.String()
+			result["Type"] = rType.String()
+			result["amount"] = json.Number(common.FormatAmount(valueInt, common.AmountDecimalPoint))
+			result["txID"] = common.BytesToHexString(tx.GetTxid())
+			result["blockNumber"] = ctrlr.Receipt.GetBlockNumber()
+			result["message"] = string(ctrlr.Result.GetMessage())
+			result["receipt"] = map[string]interface{}{
+				"fee":      ctrlr.Receipt.GetFee(),
+				"netFee":   ctrlr.Receipt.GetReceipt().GetNetFee(),
+				"netUsage": ctrlr.Receipt.GetReceipt().GetNetUsage(),
+			}
+
+			return printJSON(cmd, result)
+		},
+	}
+	cmd.Flags().IntVarP(&resourcesType, "type", "t", 0, "0 - Bandwidth / 1 - Energy")
+	return cmd
+}
+
+func accountUnfreezeV2Cmd() *cobra.Command {
+	cmd := &cobra.Command{
+		Use:   "unfreezeV2 <AMOUNT>",
+		Short: "Unfreeze TRX (Stake 2.0)",
+		Long:  "Unfreeze TRX using Stake 2.0 to release BW(default)/Energy",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if signerAddress.String() == "" {
+				return fmt.Errorf("no signer specified")
+			}
+			// get amount
+			valueInt, err := parseTRXArg(args[0], "AMOUNT")
+			if err != nil {
+				return err
+			}
+
+			rType := core.ResourceCode_BANDWIDTH
+			if resourcesType == 1 {
+				rType = core.ResourceCode_ENERGY
+			} else if resourcesType != 0 {
+				return fmt.Errorf("invalid resource. Use 0 for Bandwidth or 1 for Energy")
+			}
+
+			tx, err := conn.UnfreezeBalanceV2(
+				signerAddress.String(),
+				rType,
+				valueInt,
+			)
+			if err != nil {
+				return err
+			}
+
+			ctrlr, err := newController(signerAddress, tx.Transaction)
+			if err != nil {
+				return err
+			}
+			if stop, err := executeOrDryRun(cmd, ctrlr); err != nil || stop {
+				return err
+			}
+
+			if noPrettyOutput {
+				fmt.Println(tx, ctrlr.Receipt, ctrlr.Result)
+				return nil
+			}
+
+			result := make(map[string]interface{})
+			result["from"] = signerAddress.String()
+			result["Type"] = rType.String()
+			result["amount"] = json.Number(common.FormatAmount(valueInt, common.AmountDecimalPoint))
+			result["txID"] = common.BytesToHexString(tx.GetTxid())
+			result["blockNumber"] = ctrlr.Receipt.GetBlockNumber()
+			result["message"] = string(ctrlr.Result.GetMessage())
+			result["receipt"] = map[string]interface{}{
+				"fee":      ctrlr.Receipt.GetFee(),
+				"netFee":   ctrlr.Receipt.GetReceipt().GetNetFee(),
+				"netUsage": ctrlr.Receipt.GetReceipt().GetNetUsage(),
+			}
+
+			return printJSON(cmd, result)
+		},
+	}
+	cmd.Flags().IntVarP(&resourcesType, "type", "t", 0, "0 - Bandwidth / 1 - Energy")
+	return cmd
+}
+
+func accountSignCmd() *cobra.Command {
+	cmd := &cobra.Command{
 		Use:   "sign",
 		Short: "sign message",
 		Args:  cobra.ExactArgs(1),
@@ -631,11 +733,29 @@ func accountSub() []*cobra.Command {
 				// TODO:
 				// account := keystore.Account{Address: signerAddress.GetAddress()}
 			} else {
+				// TIP-899 defines transaction signatures only, so a PQ
+				// account has no message signature to produce.
+				// An unreadable pq-keys folder must not block an ECDSA
+				// account; report it only if the ECDSA lookup fails too.
+				_, isPQ, pqErr := lookupPQAccount(signerAddress.String())
+				if pqErr == nil && isPQ {
+					return errors.New("account sign does not support post-quantum keys " +
+						"(TIP-899 defines no message signature)")
+				}
 				ks, acct, err := store.UnlockedKeystore(signerAddress.String(), passphrase)
 				if err != nil {
+					if pqErr != nil {
+						return fmt.Errorf("%w; post-quantum account lookup also failed: %w", err, pqErr)
+					}
 					return err
 				}
-				signature, err = ks.Wallets()[0].SignText(*acct, []byte(message), useFixedLength)
+				// Closing zeroes the unlocked key.
+				defer ks.Close()
+				wallets := ks.Wallets()
+				if len(wallets) == 0 {
+					return fmt.Errorf("no wallet in the keystore for %s", signerAddress.String())
+				}
+				signature, err = wallets[0].SignText(*acct, []byte(message), useFixedLength)
 				if err != nil {
 					return err
 				}
@@ -645,15 +765,16 @@ func accountSub() []*cobra.Command {
 			result["Signer"] = signerAddress.String()
 			result["Message"] = args[0]
 			result["Signature"] = hex.EncodeToString(signature)
-			asJSON, _ := json.Marshal(result)
-			fmt.Println(common.JSONPrettyFormat(string(asJSON)))
-			return nil
+			return printJSON(cmd, result)
 		},
 	}
-	cmdSign.Flags().BoolVar(&useFixedLength, "useFixedLength", false, "--useFixedLength=true")
-	cmdSign.Flags().BoolVar(&hashMessage, "hashMessage", false, "--hashMessage=true")
+	cmd.Flags().BoolVar(&useFixedLength, "useFixedLength", false, "use fixed-length message format for signing")
+	cmd.Flags().BoolVar(&hashMessage, "hashMessage", false, "hash the message with Keccak256 before signing")
+	return cmd
+}
 
-	cmdVerify := &cobra.Command{
+func accountVerifyCmd() *cobra.Command {
+	cmd := &cobra.Command{
 		Use:   "verify",
 		Short: "verify message signature",
 		Args:  cobra.ExactArgs(2),
@@ -682,15 +803,30 @@ func accountSub() []*cobra.Command {
 			result["Signature"] = args[1]
 			result["Signer"] = addr.String()
 
-			asJSON, _ := json.Marshal(result)
-			fmt.Println(common.JSONPrettyFormat(string(asJSON)))
-			return nil
+			return printJSON(cmd, result)
 		},
 	}
-	cmdVerify.Flags().BoolVar(&useFixedLength, "useFixedLength", false, "--useFixedLength=true")
-	cmdVerify.Flags().BoolVar(&hashMessage, "hashMessage", false, "--hashMessage=true")
+	cmd.Flags().BoolVar(&useFixedLength, "useFixedLength", false, "use fixed-length message format for verification")
+	cmd.Flags().BoolVar(&hashMessage, "hashMessage", false, "hash the message with Keccak256 before verification")
+	return cmd
+}
 
-	return []*cobra.Command{cmdBalance, cmdActivate, cmdSend, cmdAddress, cmdInfo, cmdWithdraw, cmdFreeze, cmdVote, cmdPermission, cmdSign, cmdVerify}
+func accountSub() []*cobra.Command {
+	return []*cobra.Command{
+		accountBalanceCmd(),
+		addSigningFlags(accountActivateCmd()),
+		addSigningFlags(accountSendCmd()),
+		accountAddressCmd(),
+		accountInfoCmd(),
+		addSigningFlags(accountWithdrawCmd()),
+		addSigningFlags(accountFreezeCmd()),
+		addSigningFlags(accountFreezeV2Cmd()),
+		addSigningFlags(accountUnfreezeV2Cmd()),
+		addSigningFlags(accountVoteCmd()),
+		addSigningFlags(accountPermissionCmd()),
+		accountSignCmd(),
+		accountVerifyCmd(),
+	}
 }
 
 func init() {
@@ -698,8 +834,7 @@ func init() {
 		Use:   "account",
 		Short: "Account Actions",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			cmd.Help()
-			return nil
+			return cmd.Help()
 		},
 	}
 

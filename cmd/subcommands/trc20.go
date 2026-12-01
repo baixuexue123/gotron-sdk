@@ -1,22 +1,45 @@
 package cmd
 
 import (
-	"encoding/json"
 	"fmt"
 	"math/big"
 
 	"github.com/fbsobreira/gotron-sdk/pkg/address"
-	"github.com/fbsobreira/gotron-sdk/pkg/client/transaction"
 	"github.com/fbsobreira/gotron-sdk/pkg/common"
 	"github.com/fbsobreira/gotron-sdk/pkg/common/decimals"
-	"github.com/fbsobreira/gotron-sdk/pkg/keystore"
-	"github.com/fbsobreira/gotron-sdk/pkg/store"
 	"github.com/spf13/cobra"
 )
 
-func trc20Sub() []*cobra.Command {
-	cmdSend := &cobra.Command{
-		Use:     "send <ADDRESS_TO> <AMOUNT> <CONTRACT_ADDRESS> ",
+// tokenDecimalsFlag overrides the contract's decimals() lookup for the
+// trc20 send command. Negative means "query the contract".
+var tokenDecimalsFlag int64
+
+// resolveTRC20Amount scales amount into token base units. A non-negative
+// override is used as the token's decimals; otherwise lookup queries the
+// contract. A wrong scale silently moves the wrong amount, so a failed lookup
+// is fatal and points the user at --decimals.
+func resolveTRC20Amount(amount string, override int64, lookup func() (*big.Int, error)) (*big.Int, error) {
+	tokenDecimals := big.NewInt(override)
+	if override < 0 {
+		var err error
+		tokenDecimals, err = lookup()
+		if err != nil {
+			return nil, fmt.Errorf("%w (pass --decimals to override for non-standard tokens)", err)
+		}
+	}
+	if !tokenDecimals.IsInt64() || tokenDecimals.Sign() < 0 || tokenDecimals.Int64() > common.MaxTokenDecimals {
+		return nil, fmt.Errorf("token decimals %s out of range 0..%d", tokenDecimals, common.MaxTokenDecimals)
+	}
+	n, err := common.ParseAmountBig(amount, int(tokenDecimals.Int64()))
+	if err != nil {
+		return nil, fmt.Errorf("AMOUNT: %w", err)
+	}
+	return n, nil
+}
+
+func trc20SendCmd() *cobra.Command {
+	cmd := &cobra.Command{
+		Use:     "send <ADDRESS_TO> <AMOUNT> <CONTRACT_ADDRESS>",
 		Short:   "send TRC20 tokens to an address",
 		Args:    cobra.ExactArgs(3),
 		PreRunE: validateAddress,
@@ -24,10 +47,10 @@ func trc20Sub() []*cobra.Command {
 			if signerAddress.String() == "" {
 				return fmt.Errorf("no signer specified")
 			}
-			// get amount
-			value, ok := decimals.FromString(args[1])
-			if !ok {
-				return fmt.Errorf("cannot parse value %s", args[1])
+			// Validate the amount syntax before any RPC; it is scaled exactly
+			// once the token's decimals are known.
+			if _, err := common.ParseAmountBig(args[1], common.MaxTokenDecimals); err != nil {
+				return fmt.Errorf("AMOUNT: %w", err)
 			}
 
 			// get contract address
@@ -35,30 +58,26 @@ func trc20Sub() []*cobra.Command {
 			if err != nil {
 				return err
 			}
-			// get contract decimals if any
-			tokenDecimals, err := conn.TRC20GetDecimals(contract.String())
+			amount, err := resolveTRC20Amount(args[1], tokenDecimalsFlag, func() (*big.Int, error) {
+				d, err := conn.TRC20GetDecimals(contract.String())
+				if err != nil {
+					return nil, fmt.Errorf("cannot read decimals() for %s: %w", contract.String(), err)
+				}
+				return d, nil
+			})
 			if err != nil {
-				tokenDecimals = big.NewInt(0)
+				return err
 			}
-
-			amount, _ := decimals.ApplyDecimals(value, tokenDecimals.Int64())
 			tx, err := conn.TRC20Send(signerAddress.String(), addr.String(), contract.String(), amount, feeLimit)
 			if err != nil {
 				return err
 			}
 
-			var ctrlr *transaction.Controller
-			if useLedgerWallet {
-				account := keystore.Account{Address: signerAddress.GetAddress()}
-				ctrlr = transaction.NewController(conn, nil, &account, tx.Transaction, opts)
-			} else {
-				ks, acct, err := store.UnlockedKeystore(signerAddress.String(), passphrase)
-				if err != nil {
-					return err
-				}
-				ctrlr = transaction.NewController(conn, ks, acct, tx.Transaction, opts)
+			ctrlr, err := newController(signerAddress, tx.Transaction)
+			if err != nil {
+				return err
 			}
-			if err = ctrlr.ExecuteTransaction(); err != nil {
+			if stop, err := executeOrDryRun(cmd, ctrlr); err != nil || stop {
 				return err
 			}
 
@@ -67,32 +86,36 @@ func trc20Sub() []*cobra.Command {
 				return nil
 			}
 
-			addrResult := address.Address(ctrlr.Receipt.ContractAddress).String()
+			addrResult := address.Address(ctrlr.Receipt.GetContractAddress()).String()
 
 			result := make(map[string]interface{})
 			result["txID"] = common.BytesToHexString(tx.GetTxid())
-			result["blockNumber"] = ctrlr.Receipt.BlockNumber
-			result["message"] = string(ctrlr.Result.Message)
+			result["blockNumber"] = ctrlr.Receipt.GetBlockNumber()
+			result["message"] = string(ctrlr.Result.GetMessage())
 			result["contractAddress"] = addrResult
 			result["success"] = ctrlr.GetResultError() == nil
-			result["resMessage"] = string(ctrlr.Receipt.ResMessage)
+			result["resMessage"] = string(ctrlr.Receipt.GetResMessage())
 			result["receipt"] = map[string]interface{}{
-				"fee":               ctrlr.Receipt.Fee,
-				"energyFee":         ctrlr.Receipt.Receipt.EnergyFee,
-				"energyUsage":       ctrlr.Receipt.Receipt.EnergyUsage,
-				"originEnergyUsage": ctrlr.Receipt.Receipt.OriginEnergyUsage,
-				"energyUsageTotal":  ctrlr.Receipt.Receipt.EnergyUsageTotal,
-				"netFee":            ctrlr.Receipt.Receipt.NetFee,
-				"netUsage":          ctrlr.Receipt.Receipt.NetUsage,
+				"fee":               ctrlr.Receipt.GetFee(),
+				"energyFee":         ctrlr.Receipt.GetReceipt().GetEnergyFee(),
+				"energyUsage":       ctrlr.Receipt.GetReceipt().GetEnergyUsage(),
+				"originEnergyUsage": ctrlr.Receipt.GetReceipt().GetOriginEnergyUsage(),
+				"energyUsageTotal":  ctrlr.Receipt.GetReceipt().GetEnergyUsageTotal(),
+				"netFee":            ctrlr.Receipt.GetReceipt().GetNetFee(),
+				"netUsage":          ctrlr.Receipt.GetReceipt().GetNetUsage(),
 			}
 
-			asJSON, _ := json.Marshal(result)
-			fmt.Println(common.JSONPrettyFormat(string(asJSON)))
-			return nil
+			return printJSON(cmd, result)
 		},
 	}
+	cmd.Flags().Int64Var(&feeLimit, "feeLimit", 10000000, "fee limit")
+	cmd.Flags().Int64Var(&tokenDecimalsFlag, "decimals", -1,
+		"token decimals override; default queries the contract's decimals()")
+	return cmd
+}
 
-	cmdBalance := &cobra.Command{
+func trc20BalanceCmd() *cobra.Command {
+	cmd := &cobra.Command{
 		Use:     "balance <ADDRESS_TO> <CONTRACT_ADDRESS> ",
 		Short:   "get TRC20 balance from contract",
 		Args:    cobra.ExactArgs(2),
@@ -131,13 +154,17 @@ func trc20Sub() []*cobra.Command {
 			result := make(map[string]interface{})
 			result["balance"] = fmt.Sprintf("%s %s", amount.String(), symbol)
 
-			asJSON, _ := json.Marshal(result)
-			fmt.Println(common.JSONPrettyFormat(string(asJSON)))
-			return nil
+			return printJSON(cmd, result)
 		},
 	}
+	return cmd
+}
 
-	return []*cobra.Command{cmdSend, cmdBalance}
+func trc20Sub() []*cobra.Command {
+	return []*cobra.Command{
+		addSigningFlags(trc20SendCmd()),
+		trc20BalanceCmd(),
+	}
 }
 
 func init() {
@@ -145,8 +172,7 @@ func init() {
 		Use:   "trc20",
 		Short: "TRC20 Manager",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			cmd.Help()
-			return nil
+			return cmd.Help()
 		},
 	}
 

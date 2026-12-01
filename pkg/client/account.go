@@ -1,7 +1,10 @@
+// Package client provides a gRPC client for interacting with the TRON network.
 package client
 
 import (
 	"bytes"
+	"context"
+	"errors"
 	"fmt"
 	"math/big"
 	"time"
@@ -11,11 +14,24 @@ import (
 	"github.com/fbsobreira/gotron-sdk/pkg/common"
 	"github.com/fbsobreira/gotron-sdk/pkg/proto/api"
 	"github.com/fbsobreira/gotron-sdk/pkg/proto/core"
-	"google.golang.org/protobuf/proto"
 )
+
+// ErrAccountNotFound is returned by GetAccount and the functions built on it
+// when the node has no account for the address, as for an address that has
+// never been funded. Test for it with errors.Is to tell it apart from a
+// network or RPC error.
+var ErrAccountNotFound = errors.New("account not found")
 
 // GetAccount from BASE58 address
 func (g *GrpcClient) GetAccount(addr string) (*core.Account, error) {
+	ctx, cancel := g.newContext()
+	defer cancel()
+	return g.GetAccountCtx(ctx, addr)
+}
+
+// GetAccountCtx is the context-aware version of GetAccount.
+func (g *GrpcClient) GetAccountCtx(ctx context.Context, addr string) (*core.Account, error) {
+	ctx = g.withAPIKey(ctx)
 	account := new(core.Account)
 	var err error
 
@@ -24,30 +40,45 @@ func (g *GrpcClient) GetAccount(addr string) (*core.Account, error) {
 		return nil, err
 	}
 
-	ctx, cancel := g.getContext()
-	defer cancel()
-
-	acc, err := g.Client.GetAccount(ctx, account)
+	w, err := g.wallet()
 	if err != nil {
 		return nil, err
 	}
+	acc, err := w.GetAccount(ctx, account)
+	if err != nil {
+		return nil, err
+	}
+	// A substituted WalletClient can return (nil, nil); a real gRPC round trip
+	// always materialises a message. Check before field access.
+	if acc == nil {
+		return nil, ErrAccountNotFound
+	}
 	if !bytes.Equal(acc.Address, account.Address) {
-		return nil, fmt.Errorf("account not found")
+		return nil, ErrAccountNotFound
 	}
 	return acc, nil
 }
 
 // GetRewardsInfo from BASE58 address
 func (g *GrpcClient) GetRewardsInfo(addr string) (int64, error) {
+	ctx, cancel := g.newContext()
+	defer cancel()
+	return g.GetRewardsInfoCtx(ctx, addr)
+}
+
+// GetRewardsInfoCtx is the context-aware version of GetRewardsInfo.
+func (g *GrpcClient) GetRewardsInfoCtx(ctx context.Context, addr string) (int64, error) {
+	ctx = g.withAPIKey(ctx)
 	addrBytes, err := common.DecodeCheck(addr)
 	if err != nil {
 		return 0, err
 	}
 
-	ctx, cancel := g.getContext()
-	defer cancel()
-
-	rewards, err := g.Client.GetRewardInfo(ctx, GetMessageBytes(addrBytes))
+	w, err := g.wallet()
+	if err != nil {
+		return 0, err
+	}
+	rewards, err := w.GetRewardInfo(ctx, GetMessageBytes(addrBytes))
 	if err != nil {
 		return 0, err
 	}
@@ -56,6 +87,14 @@ func (g *GrpcClient) GetRewardsInfo(addr string) (int64, error) {
 
 // GetAccountNet return account resources from BASE58 address
 func (g *GrpcClient) GetAccountNet(addr string) (*api.AccountNetMessage, error) {
+	ctx, cancel := g.newContext()
+	defer cancel()
+	return g.GetAccountNetCtx(ctx, addr)
+}
+
+// GetAccountNetCtx is the context-aware version of GetAccountNet.
+func (g *GrpcClient) GetAccountNetCtx(ctx context.Context, addr string) (*api.AccountNetMessage, error) {
+	ctx = g.withAPIKey(ctx)
 	account := new(core.Account)
 	var err error
 
@@ -64,14 +103,23 @@ func (g *GrpcClient) GetAccountNet(addr string) (*api.AccountNetMessage, error) 
 		return nil, err
 	}
 
-	ctx, cancel := g.getContext()
-	defer cancel()
-
-	return g.Client.GetAccountNet(ctx, account)
+	w, err := g.wallet()
+	if err != nil {
+		return nil, err
+	}
+	return w.GetAccountNet(ctx, account)
 }
 
 // CreateAccount activate tron account
 func (g *GrpcClient) CreateAccount(from, addr string) (*api.TransactionExtention, error) {
+	ctx, cancel := g.newContext()
+	defer cancel()
+	return g.CreateAccountCtx(ctx, from, addr)
+}
+
+// CreateAccountCtx is the context-aware version of CreateAccount.
+func (g *GrpcClient) CreateAccountCtx(ctx context.Context, from, addr string) (*api.TransactionExtention, error) {
+	ctx = g.withAPIKey(ctx)
 	var err error
 
 	contract := &core.AccountCreateContract{}
@@ -81,24 +129,31 @@ func (g *GrpcClient) CreateAccount(from, addr string) (*api.TransactionExtention
 	if contract.AccountAddress, err = common.DecodeCheck(addr); err != nil {
 		return nil, err
 	}
-	ctx, cancel := g.getContext()
-	defer cancel()
 
-	tx, err := g.Client.CreateAccount2(ctx, contract)
+	w, err := g.wallet()
 	if err != nil {
 		return nil, err
 	}
-	if proto.Size(tx) == 0 {
-		return nil, fmt.Errorf("bad transaction")
+	tx, err := w.CreateAccount2(ctx, contract)
+	if err != nil {
+		return nil, err
 	}
-	if tx.GetResult().GetCode() != 0 {
-		return nil, fmt.Errorf("%s", tx.GetResult().GetMessage())
+	if err := requireTxExtension(tx, "create account"); err != nil {
+		return nil, err
 	}
 	return tx, nil
 }
 
 // UpdateAccount change account name
 func (g *GrpcClient) UpdateAccount(from, accountName string) (*api.TransactionExtention, error) {
+	ctx, cancel := g.newContext()
+	defer cancel()
+	return g.UpdateAccountCtx(ctx, from, accountName)
+}
+
+// UpdateAccountCtx is the context-aware version of UpdateAccount.
+func (g *GrpcClient) UpdateAccountCtx(ctx context.Context, from, accountName string) (*api.TransactionExtention, error) {
+	ctx = g.withAPIKey(ctx)
 	var err error
 	contract := &core.AccountUpdateContract{}
 	contract.AccountName = []byte(accountName)
@@ -106,65 +161,70 @@ func (g *GrpcClient) UpdateAccount(from, accountName string) (*api.TransactionEx
 		return nil, err
 	}
 
-	ctx, cancel := g.getContext()
-	defer cancel()
-
-	tx, err := g.Client.UpdateAccount2(ctx, contract)
+	w, err := g.wallet()
 	if err != nil {
 		return nil, err
 	}
-	if proto.Size(tx) == 0 {
-		return nil, fmt.Errorf("bad transaction")
+	tx, err := w.UpdateAccount2(ctx, contract)
+	if err != nil {
+		return nil, err
 	}
-	if tx.GetResult().GetCode() != 0 {
-		return nil, fmt.Errorf("%s", tx.GetResult().GetMessage())
+	if err := requireTxExtension(tx, "update account"); err != nil {
+		return nil, err
 	}
 	return tx, nil
 }
 
 // GetAccountDetailed from BASE58 address
 func (g *GrpcClient) GetAccountDetailed(addr string) (*account.Account, error) {
+	ctx, cancel := g.newContext()
+	defer cancel()
+	return g.GetAccountDetailedCtx(ctx, addr)
+}
 
-	acc, err := g.GetAccount(addr)
+// GetAccountDetailedCtx is the context-aware version of GetAccountDetailed.
+func (g *GrpcClient) GetAccountDetailedCtx(ctx context.Context, addr string) (*account.Account, error) {
+
+	acc, err := g.GetAccountCtx(ctx, addr)
 	if err != nil {
 		return nil, err
 	}
 
-	accR, err := g.GetAccountResource(addr)
+	accR, err := g.GetAccountResourceCtx(ctx, addr)
 	if err != nil {
 		return nil, err
 	}
 
-	accDeleagated, err := g.GetDelegatedResources(addr)
+	accDeleagated, err := g.GetDelegatedResourcesCtx(ctx, addr)
 	if err != nil {
 		return nil, err
 	}
 
-	accDeleagatedV2, err := g.GetDelegatedResourcesV2(addr)
+	accDeleagatedV2, err := g.GetDelegatedResourcesV2Ctx(ctx, addr)
 	if err != nil {
 		return nil, err
 	}
 
-	accUnfreezeLeft, err := g.GetAvailableUnfreezeCount(addr)
+	accUnfreezeLeft, err := g.GetAvailableUnfreezeCountCtx(ctx, addr)
 	if err != nil {
 		return nil, err
 	}
 
-	rewards, err := g.GetRewardsInfo(addr)
+	rewards, err := g.GetRewardsInfoCtx(ctx, addr)
 	if err != nil {
 		return nil, err
 	}
 
-	withdrawableAmount, err := g.GetCanWithdrawUnfreezeAmount(addr, time.Now().UnixMilli())
+	withdrawableAmount, err := g.GetCanWithdrawUnfreezeAmountCtx(ctx, addr, time.Now().UnixMilli())
 	if err != nil {
 		return nil, err
 	}
 
-	maxCanDelegateBandwidth, err := g.GetCanDelegatedMaxSize(addr, int32(core.ResourceCode_BANDWIDTH))
+	maxCanDelegateBandwidth, err := g.GetCanDelegatedMaxSizeCtx(ctx, addr, int32(core.ResourceCode_BANDWIDTH))
 	if err != nil {
 		return nil, err
 	}
-	maxCanDelegateEnergy, err := g.GetCanDelegatedMaxSize(addr, int32(core.ResourceCode_ENERGY))
+	maxCanDelegateEnergy, err := g.GetCanDelegatedMaxSizeCtx(ctx, addr, int32(core.ResourceCode_ENERGY))
 	if err != nil {
 		return nil, err
 	}
@@ -308,24 +368,30 @@ func (g *GrpcClient) GetAccountDetailed(addr string) (*account.Account, error) {
 
 // WithdrawBalance rewards from account
 func (g *GrpcClient) WithdrawBalance(from string) (*api.TransactionExtention, error) {
+	ctx, cancel := g.newContext()
+	defer cancel()
+	return g.WithdrawBalanceCtx(ctx, from)
+}
+
+// WithdrawBalanceCtx is the context-aware version of WithdrawBalance.
+func (g *GrpcClient) WithdrawBalanceCtx(ctx context.Context, from string) (*api.TransactionExtention, error) {
+	ctx = g.withAPIKey(ctx)
 	var err error
 	contract := &core.WithdrawBalanceContract{}
 	if contract.OwnerAddress, err = common.DecodeCheck(from); err != nil {
 		return nil, err
 	}
 
-	ctx, cancel := g.getContext()
-	defer cancel()
-
-	tx, err := g.Client.WithdrawBalance2(ctx, contract)
+	w, err := g.wallet()
 	if err != nil {
 		return nil, err
 	}
-	if proto.Size(tx) == 0 {
-		return nil, fmt.Errorf("bad transaction")
+	tx, err := w.WithdrawBalance2(ctx, contract)
+	if err != nil {
+		return nil, err
 	}
-	if tx.GetResult().GetCode() != 0 {
-		return nil, fmt.Errorf("%s", tx.GetResult().GetMessage())
+	if err := requireTxExtension(tx, "withdraw balance"); err != nil {
+		return nil, err
 	}
 	return tx, nil
 }
@@ -351,7 +417,7 @@ func makePermission(name string, pType core.Permission_PermissionType, id int32,
 		})
 	}
 	var bigOP *big.Int
-	if operations != nil && len(operations) > 0 {
+	if len(operations) > 0 {
 		bigOP = big.NewInt(0)
 		for k, o := range operations {
 			if o {
@@ -391,21 +457,54 @@ func makePermission(name string, pType core.Permission_PermissionType, id int32,
 
 // UpdateAccountPermission change account permission
 func (g *GrpcClient) UpdateAccountPermission(from string, owner, witness map[string]interface{}, actives []map[string]interface{}) (*api.TransactionExtention, error) {
+	ctx, cancel := g.newContext()
+	defer cancel()
+	return g.UpdateAccountPermissionCtx(ctx, from, owner, witness, actives)
+}
+
+// permField reads one field from a caller-supplied permission map with a checked
+// assertion. The public API takes map[string]interface{}, so a missing key — or a
+// plain int where int64 was meant — would otherwise panic part-way through a
+// multisig permission update rather than returning an error.
+func permField[T any](m map[string]interface{}, scope, key string) (T, error) {
+	var zero T
+	v, ok := m[key]
+	if !ok {
+		return zero, fmt.Errorf("%s permission: missing %q", scope, key)
+	}
+	t, ok := v.(T)
+	if !ok {
+		return zero, fmt.Errorf("%s permission: %q must be %T, got %T", scope, key, zero, v)
+	}
+	return t, nil
+}
+
+// UpdateAccountPermissionCtx is the context-aware version of UpdateAccountPermission.
+func (g *GrpcClient) UpdateAccountPermissionCtx(ctx context.Context, from string, owner, witness map[string]interface{}, actives []map[string]interface{}) (*api.TransactionExtention, error) {
+	ctx = g.withAPIKey(ctx)
 
 	if len(actives) > 8 {
 		return nil, fmt.Errorf("cant have more than 8 active operations")
 	}
 
 	if owner == nil {
-		return nil, fmt.Errorf("owner is manadory")
+		return nil, fmt.Errorf("owner is mandatory")
+	}
+	ownerThreshold, err := permField[int64](owner, "owner", "threshold")
+	if err != nil {
+		return nil, err
+	}
+	ownerKeys, err := permField[map[string]int64](owner, "owner", "keys")
+	if err != nil {
+		return nil, err
 	}
 	ownerPermission, err := makePermission(
 		"owner",
 		core.Permission_Owner,
 		0,
-		owner["threshold"].(int64),
+		ownerThreshold,
 		nil,
-		owner["keys"].(map[string]int64),
+		ownerKeys,
 	)
 	if err != nil {
 		return nil, err
@@ -421,13 +520,30 @@ func (g *GrpcClient) UpdateAccountPermission(from string, owner, witness map[str
 	if actives != nil {
 		activesPermission := make([]*core.Permission, 0)
 		for i, active := range actives {
+			scope := fmt.Sprintf("active[%d]", i)
+			activeName, err := permField[string](active, scope, "name")
+			if err != nil {
+				return nil, err
+			}
+			activeThreshold, err := permField[int64](active, scope, "threshold")
+			if err != nil {
+				return nil, err
+			}
+			activeOps, err := permField[map[string]bool](active, scope, "operations")
+			if err != nil {
+				return nil, err
+			}
+			activeKeys, err := permField[map[string]int64](active, scope, "keys")
+			if err != nil {
+				return nil, err
+			}
 			activeP, err := makePermission(
-				active["name"].(string),
+				activeName,
 				core.Permission_Active,
 				int32(2+i),
-				active["threshold"].(int64),
-				active["operations"].(map[string]bool),
-				active["keys"].(map[string]int64),
+				activeThreshold,
+				activeOps,
+				activeKeys,
 			)
 			if err != nil {
 				return nil, err
@@ -438,35 +554,38 @@ func (g *GrpcClient) UpdateAccountPermission(from string, owner, witness map[str
 	}
 
 	if witness != nil {
+		witnessThreshold, err := permField[int64](witness, "witness", "threshold")
+		if err != nil {
+			return nil, err
+		}
+		witnessKeys, err := permField[map[string]int64](witness, "witness", "keys")
+		if err != nil {
+			return nil, err
+		}
 		witnessPermission, err := makePermission(
 			"witness",
 			core.Permission_Witness,
 			1,
-			witness["threshold"].(int64),
+			witnessThreshold,
 			nil,
-			witness["keys"].(map[string]int64),
+			witnessKeys,
 		)
-		if err != nil {
-			return nil, err
-		}
 		if err != nil {
 			return nil, err
 		}
 		contract.Witness = witnessPermission
 	}
 
-	ctx, cancel := g.getContext()
-	defer cancel()
-
-	tx, err := g.Client.AccountPermissionUpdate(ctx, contract)
+	w, err := g.wallet()
 	if err != nil {
 		return nil, err
 	}
-	if proto.Size(tx) == 0 {
-		return nil, fmt.Errorf("bad transaction")
+	tx, err := w.AccountPermissionUpdate(ctx, contract)
+	if err != nil {
+		return nil, err
 	}
-	if tx.GetResult().GetCode() != 0 {
-		return nil, fmt.Errorf("%s", tx.GetResult().GetMessage())
+	if err := requireTxExtension(tx, "update account permission"); err != nil {
+		return nil, err
 	}
 	return tx, nil
 }

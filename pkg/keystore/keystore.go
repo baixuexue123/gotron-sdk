@@ -18,6 +18,21 @@
 //
 // Keys are stored as encrypted JSON files according to the Web3 Secret Storage specification.
 // See https://github.com/ethereum/wiki/wiki/Web3-Secret-Storage-Definition for more information.
+//
+// # Concurrency
+//
+// A KeyStore is safe for concurrent use by multiple goroutines. All exported
+// methods acquire the necessary locks internally. In particular:
+//
+//   - [KeyStore.SignHash] and [KeyStore.SignTx] hold a read lock while
+//     accessing the unlocked key, so concurrent signing is safe.
+//   - [KeyStore.Lock], [KeyStore.Unlock], and [KeyStore.TimedUnlock] hold a
+//     write lock while mutating the set of unlocked keys.
+//   - [KeyStore.Close] may be called from any goroutine and is idempotent.
+//
+// Callers must not retain or share *[Key] values returned by
+// [KeyStore.GetDecryptedKey]; the key material is owned by the caller and
+// must be zeroized (see [zeroKey]) when no longer needed.
 package keystore
 
 import (
@@ -26,6 +41,7 @@ import (
 	crand "crypto/rand"
 	"crypto/sha256"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -40,16 +56,41 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-// ErrLocked ...
 var (
-	ErrLocked  = NewAuthNeededError("password or unlock")
+	// ErrLocked is returned when an operation requires an unlocked account.
+	ErrLocked = NewAuthNeededError("password or unlock")
+	// ErrNoMatch is returned when no key matches the given address or file.
 	ErrNoMatch = errors.New("no key for given address or file")
+	// ErrDecrypt is returned when a key cannot be decrypted with the given passphrase.
 	ErrDecrypt = errors.New("could not decrypt key with given passphrase")
 
 	// ErrAccountAlreadyExists is returned if an account attempted to import is
 	// already present in the keystore.
 	ErrAccountAlreadyExists = errors.New("account already exists")
+
+	// ErrTooManySignatures is returned when the transaction already carries
+	// MaxTotalSignatures signatures, so the node would reject another.
+	// signer.ErrTooManySignatures is the same error; the "signer:" prefix is
+	// kept from when it was defined there, so its text did not change.
+	ErrTooManySignatures = errors.New("signer: transaction already has the maximum number of signatures")
 )
+
+// MaxTotalSignatures is the most signatures a TRON transaction may carry:
+// ECDSA signatures plus TIP-899 pq_auth_sig entries together. It mirrors the
+// node's TOTAL_SIGN_NUM, a genesis constant that proposals cannot change.
+// signer.MaxTotalSignatures is the same value.
+const MaxTotalSignatures = 5
+
+// CheckSignatureRoom returns an error wrapping ErrTooManySignatures when tx
+// already carries MaxTotalSignatures signatures (ECDSA and pq_auth_sig
+// together), so another one would make the node reject it. Signers call it
+// before any key or device use.
+func CheckSignatureRoom(tx *core.Transaction) error {
+	if n := len(tx.GetSignature()) + len(tx.GetPqAuthSig()); n >= MaxTotalSignatures {
+		return fmt.Errorf("%w: %d of %d", ErrTooManySignatures, n, MaxTotalSignatures)
+	}
+	return nil
+}
 
 // KeyStoreType is the reflect type of a keystore backend.
 var KeyStoreType = reflect.TypeOf(&KeyStore{})
@@ -72,9 +113,9 @@ type KeyStore struct {
 	updateScope event.SubscriptionScope // Subscription scope tracking current live listeners
 	updating    bool                    // Whether the event notification loop is running
 
-	mu       sync.RWMutex
-	importMu sync.Mutex // Import Mutex locks the import to prevent two insertions from racing
-
+	mu        sync.RWMutex
+	importMu  sync.Mutex // Import Mutex locks the import to prevent two insertions from racing
+	closeOnce sync.Once
 }
 
 type unlocked struct {
@@ -99,11 +140,12 @@ func (ks *KeyStore) init(keydir string) {
 	ks.unlocked = make(map[string]*unlocked)
 	ks.cache, ks.changes = newAccountCache(keydir)
 
-	// TODO: In order for this finalizer to work, there must be no references
-	// to ks. addressCache doesn't keep a reference but unlocked keys do,
-	// so the finalizer will not trigger until all timed unlocks have expired.
+	// Last-resort cleanup: if Close() is never called, the GC finalizer
+	// will eventually release resources. Note that active TimedUnlock
+	// goroutines hold a reference to ks, so the finalizer won't trigger
+	// until all timed unlocks have expired. Prefer calling Close() explicitly.
 	runtime.SetFinalizer(ks, func(m *KeyStore) {
-		m.cache.close()
+		m.Close()
 	})
 	// Create the initial list of wallets from the cache
 	accs := ks.cache.accounts()
@@ -112,6 +154,27 @@ func (ks *KeyStore) init(keydir string) {
 	for i := 0; i < len(accs); i++ {
 		ks.wallets[i] = &keystoreWallet{account: accs[i], keystore: ks}
 	}
+}
+
+// Close stops the account cache watcher and releases resources.
+// Any active subscriptions are terminated and unlocked keys are zeroed.
+// It is safe to call Close multiple times.
+func (ks *KeyStore) Close() {
+	ks.closeOnce.Do(func() {
+		ks.mu.Lock()
+		for _, u := range ks.unlocked {
+			if u.abort != nil {
+				close(u.abort)
+			}
+			if u.PrivateKey != nil {
+				zeroKey(u.PrivateKey)
+			}
+		}
+		ks.unlocked = make(map[string]*unlocked)
+		ks.updateScope.Close()
+		ks.mu.Unlock()
+		ks.cache.close()
+	})
 }
 
 // Wallets implements account.Backend, returning all single-key wallets from the
@@ -271,6 +334,9 @@ func (ks *KeyStore) SignHash(a Account, hash []byte) ([]byte, error) {
 
 // SignTx signs the given transaction with the requested account.
 func (ks *KeyStore) SignTx(a Account, tx *core.Transaction) (*core.Transaction, error) {
+	if err := CheckSignatureRoom(tx); err != nil {
+		return nil, err
+	}
 	// Look up the key to sign with and abort if it cannot be found
 	ks.mu.RLock()
 	defer ks.mu.RUnlock()
@@ -279,8 +345,6 @@ func (ks *KeyStore) SignTx(a Account, tx *core.Transaction) (*core.Transaction, 
 	if !found {
 		return nil, ErrLocked
 	}
-	defer zeroKey(unlockedKey.PrivateKey)
-
 	rawData, err := proto.Marshal(tx.GetRawData())
 	if err != nil {
 		return nil, err
@@ -294,7 +358,6 @@ func (ks *KeyStore) SignTx(a Account, tx *core.Transaction) (*core.Transaction, 
 		return nil, err
 	}
 	tx.Signature = append(tx.Signature, signature)
-	_ = unlockedKey
 	return tx, nil
 }
 
@@ -313,6 +376,10 @@ func (ks *KeyStore) SignHashWithPassphrase(a Account, passphrase string, hash []
 // SignTxWithPassphrase signs the transaction if the private key matching the
 // given address can be decrypted with the given passphrase.
 func (ks *KeyStore) SignTxWithPassphrase(a Account, passphrase string, tx *core.Transaction) (*core.Transaction, error) {
+	// Check before the scrypt decryption, which is the expensive part.
+	if err := CheckSignatureRoom(tx); err != nil {
+		return nil, err
+	}
 	_, key, err := ks.GetDecryptedKey(a, passphrase)
 	if err != nil {
 		return nil, err
@@ -341,14 +408,24 @@ func (ks *KeyStore) Unlock(a Account, passphrase string) error {
 }
 
 // Lock removes the private key with the given address from memory.
+// The decrypted key material is zeroized before removal.
 func (ks *KeyStore) Lock(addr address.Address) error {
 	ks.mu.Lock()
-	if unl, found := ks.unlocked[addr.String()]; found {
-		ks.mu.Unlock()
-		ks.expire(addr, unl, time.Duration(0)*time.Nanosecond)
-	} else {
-		ks.mu.Unlock()
+	defer ks.mu.Unlock()
+
+	u, found := ks.unlocked[addr.String()]
+	if !found {
+		return nil
 	}
+	// Stop any active expire goroutine.
+	if u.abort != nil {
+		close(u.abort)
+	}
+	// Zeroize the private key and remove from unlocked set.
+	if u.PrivateKey != nil {
+		zeroKey(u.PrivateKey)
+	}
+	delete(ks.unlocked, addr.String())
 	return nil
 }
 
@@ -375,8 +452,10 @@ func (ks *KeyStore) TimedUnlock(a Account, passphrase string, timeout time.Durat
 			zeroKey(key.PrivateKey)
 			return nil
 		}
-		// Terminate the expire goroutine and replace it below.
+		// Terminate the expire goroutine and zeroize the old key
+		// before replacing it below.
 		close(u.abort)
+		zeroKey(u.PrivateKey)
 	}
 	if timeout > 0 {
 		u = &unlocked{Key: key, abort: make(chan struct{})}
@@ -430,10 +509,11 @@ func (ks *KeyStore) expire(addr address.Address, u *unlocked, timeout time.Durat
 // NewAccount generates a new key and stores it into the key directory,
 // encrypting it with the passphrase.
 func (ks *KeyStore) NewAccount(passphrase string) (Account, error) {
-	_, account, err := storeNewKey(ks.storage, crand.Reader, passphrase)
+	key, account, err := storeNewKey(ks.storage, crand.Reader, passphrase)
 	if err != nil {
 		return Account{}, err
 	}
+	zeroKey(key.PrivateKey)
 	// Add the account to the cache immediately rather
 	// than waiting for file system notifications to pick it up.
 	ks.cache.add(account)
@@ -447,6 +527,7 @@ func (ks *KeyStore) Export(a Account, passphrase, newPassphrase string) (keyJSON
 	if err != nil {
 		return nil, err
 	}
+	defer zeroKey(key.PrivateKey)
 	var N, P int
 	if store, ok := ks.storage.(*keyStorePassphrase); ok {
 		N, P = store.scryptN, store.scryptP
@@ -506,11 +587,16 @@ func (ks *KeyStore) Update(a Account, passphrase, newPassphrase string) error {
 	if err != nil {
 		return err
 	}
+	defer zeroKey(key.PrivateKey)
 	return ks.storage.StoreKey(a.URL.Path, key, newPassphrase)
 }
 
-// zeroKey zeroes a private key in memory.
+// zeroKey zeroes a private key in memory. It is best-effort: copies left by
+// stack growth, big.Int reallocation or the signing code are out of its reach.
 func zeroKey(k *ecdsa.PrivateKey) {
+	if k == nil || k.D == nil {
+		return
+	}
 	b := k.D.Bits()
 	for i := range b {
 		b[i] = 0

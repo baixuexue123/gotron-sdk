@@ -1,7 +1,6 @@
 package cmd
 
 import (
-	"encoding/json"
 	"fmt"
 	"strings"
 	"time"
@@ -14,10 +13,8 @@ import (
 	"google.golang.org/protobuf/reflect/protoreflect"
 )
 
-var ()
-
-func bcSub() []*cobra.Command {
-	cmdNode := &cobra.Command{
+func bcNodeCmd() *cobra.Command {
+	return &cobra.Command{
 		Use:   "node",
 		Short: "get node metrics",
 		Args:  cobra.NoArgs,
@@ -32,15 +29,15 @@ func bcSub() []*cobra.Command {
 				return nil
 			}
 
-			asJSON, _ := json.Marshal(info)
-			fmt.Println(common.JSONPrettyFormat(string(asJSON)))
-			return nil
+			return printJSON(cmd, info)
 		},
 	}
+}
 
-	cmdMT := &cobra.Command{
+func bcMTCmd() *cobra.Command {
+	return &cobra.Command{
 		Use:   "mt",
-		Short: "get network next maintainance time",
+		Short: "get network next maintenance time",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			info, err := conn.GetNextMaintenanceTime()
@@ -58,13 +55,13 @@ func bcSub() []*cobra.Command {
 			result["nextTimestamp"] = info.GetNum()
 			result["date"] = t.UTC().Format(time.RFC3339)
 
-			asJSON, _ := json.Marshal(result)
-			fmt.Println(common.JSONPrettyFormat(string(asJSON)))
-			return nil
+			return printJSON(cmd, result)
 		},
 	}
+}
 
-	cmdTX := &cobra.Command{
+func bcTXCmd() *cobra.Command {
+	return &cobra.Command{
 		Use:   "tx <HASH>",
 		Short: "get tx info by hash",
 		Args:  cobra.ExactArgs(1),
@@ -197,13 +194,17 @@ func bcSub() []*cobra.Command {
 			}
 			result["contract"] = parseContractHumanReadable(structs.Map(c))
 
-			asJSON, _ := json.Marshal(result)
-			fmt.Println(common.JSONPrettyFormat(string(asJSON)))
-			return nil
+			return printJSON(cmd, result)
 		},
 	}
+}
 
-	return []*cobra.Command{cmdNode, cmdMT, cmdTX}
+func bcSub() []*cobra.Command {
+	return []*cobra.Command{
+		bcNodeCmd(),
+		bcMTCmd(),
+		bcTXCmd(),
+	}
 }
 
 func parseContractHumanReadable(ck map[string]interface{}) map[string]interface{} {
@@ -242,8 +243,7 @@ func init() {
 		Use:   "bc",
 		Short: "Blockchain Actions",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			cmd.Help()
-			return nil
+			return cmd.Help()
 		},
 	}
 

@@ -1,3 +1,4 @@
+// Package contract provides smart contract interaction utilities for TRON.
 package contract
 
 import (
@@ -6,7 +7,7 @@ import (
 	"github.com/fbsobreira/gotron-sdk/pkg/proto/core"
 )
 
-// JSONABI data format
+// JSONABI represents a single ABI entry in the standard Ethereum JSON ABI format.
 type JSONABI struct {
 	Anonymous bool `json:"anonymous"`
 	Constant  bool `json:"constant"`
@@ -50,12 +51,35 @@ func getType(str string) core.SmartContract_ABI_Entry_EntryType {
 		return core.SmartContract_ABI_Entry_Event
 	case "fallback":
 		return core.SmartContract_ABI_Entry_Fallback
+	case "receive":
+		return core.SmartContract_ABI_Entry_Receive
+	case "error":
+		return core.SmartContract_ABI_Entry_Error
 	default:
 		return core.SmartContract_ABI_Entry_UnknownEntryType
 	}
 }
 
-// JSONtoABI converts json string to ABI entry
+func resolveState(abi JSONABI, entryType core.SmartContract_ABI_Entry_EntryType) core.SmartContract_ABI_Entry_StateMutabilityType {
+	if abi.StateMutability != "" {
+		return getState(abi.StateMutability)
+	}
+	// Legacy ABI compatibility: infer mutability from constant/payable flags.
+	if abi.Payable {
+		return core.SmartContract_ABI_Entry_Payable
+	}
+	if abi.Constant {
+		return core.SmartContract_ABI_Entry_View
+	}
+	switch entryType {
+	case core.SmartContract_ABI_Entry_Function, core.SmartContract_ABI_Entry_Constructor, core.SmartContract_ABI_Entry_Fallback:
+		return core.SmartContract_ABI_Entry_Nonpayable
+	default:
+		return core.SmartContract_ABI_Entry_UnknownMutabilityType
+	}
+}
+
+// JSONtoABI parses a JSON array of ABI entries into a proto SmartContract_ABI.
 func JSONtoABI(jsonSTR string) (*core.SmartContract_ABI, error) {
 	jABI := []JSONABI{}
 	if err := json.Unmarshal([]byte(jsonSTR), &jABI); err != nil {
@@ -80,6 +104,7 @@ func JSONtoABI(jsonSTR string) (*core.SmartContract_ABI, error) {
 				Type:    output.Type,
 			})
 		}
+		entryType := getType(v.Type)
 		ABI.Entrys = append(ABI.Entrys,
 			&core.SmartContract_ABI_Entry{
 				Anonymous:       v.Anonymous,
@@ -88,8 +113,8 @@ func JSONtoABI(jsonSTR string) (*core.SmartContract_ABI, error) {
 				Payable:         v.Payable,
 				Inputs:          inputs,
 				Outputs:         outputs,
-				Type:            getType(v.Type),
-				StateMutability: getState(v.StateMutability),
+				Type:            entryType,
+				StateMutability: resolveState(v, entryType),
 			})
 	}
 	return ABI, nil

@@ -1,7 +1,34 @@
-tronctl
-tonctl-docs
-bin
-.idea/
+# Go binaries
+*.exe
+*.exe~
+*.dll
+*.so
+/tronctl
+tronctl-docs
+bin/
+dist/
+# tronctl-pq archives downloaded by release.yaml for GoReleaser
+dist-pq/
+# keys
+*.pem
 *.key
-scripts/*
+# tronbox keys
+accounts.json
+# Go test binary, build with `go test -c`
+*.out
+# dotenv environment variable files
+.env
+.env.test
+# Mac system files
 .DS_Store
+# VS Code settings
+.vscode/
+# JetBrains IDEs
+.idea/
+*.test
+# Local working notes, task files and scratch docs (never committed)
+.local/
+# Claude Code: local session state and personal instruction overrides
+# (to share something here later, negate it, e.g. !.claude/commands/)
+.claude/
+CLAUDE.local.md
